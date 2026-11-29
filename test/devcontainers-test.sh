@@ -46,6 +46,9 @@ for tool in head mktemp rm mkdir chmod cat jq sort tail; do
 done
 
 # ---------------------------------------------------------------- fakes
+#
+# The fakes use #!/bin/bash, not #!/usr/bin/env bash: they run with a PATH of
+# BIN:SYSTOOLS and nothing else, so `env` could not find bash to exec.
 
 # docker: the module only checks for its presence.
 cat >"$BIN/docker" <<'FAKE'

@@ -247,6 +247,11 @@ run_installation() {
   # Expose Docker memory metrics on Raspberry Pi (edits /boot/firmware/cmdline.txt)
   configure_memory_cgroup
 
+  # After docker: the devcontainer CLI drives the daemon. A group added by
+  # configure_docker_access only applies to new logins, so a session that
+  # installs and then immediately runs `devcontainer` may need to re-login.
+  install_optional_devcontainer_cli
+
   # OS-specific service enabling
   enable_services
 
@@ -287,6 +292,7 @@ source "$INSTALLER_DIR/install/docker.sh"
 source "$INSTALLER_DIR/install/runtime.sh"
 source "$INSTALLER_DIR/install/config.sh"
 source "$INSTALLER_DIR/install/gh-binary.sh"
+source "$INSTALLER_DIR/install/devcontainers.sh"
 source "$INSTALLER_DIR/install/ai-tools.sh"
 
 run_installation

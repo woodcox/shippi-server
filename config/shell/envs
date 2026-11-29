@@ -1,5 +1,8 @@
 export PATH="$PATH:$HOME/.local/bin"
 export PATH="$HOME/.bun/bin:$PATH"
+# install/devcontainers.sh puts the Dev Container CLI here with its own bundled
+# node, so `devcontainer` works without a global npm install.
+export PATH="$HOME/.devcontainers/bin:$PATH"
 
 # One editor for everything. install.sh puts msedit in ~/.local/bin; fall back
 # to fresh or nano if this file is used on a box that skipped it.

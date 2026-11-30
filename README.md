@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/woodcox/shippi-server/main/install.
 - **Optional editor**: [Fresh](https://getfresh.dev) (`~/.local/bin/fresh`)
 - **Dev tools**: bun, docker, git, github-cli, lazygit, lazydocker, mise, herdr, btop, jq and kitty-terminfo
 - **Optional AI tools**: opencode, claude-code, hermes-agent and [opencode-quota](https://github.com/slkiser/opencode-quota) for OpenCode Go usage limits
-- **Optional productivity tools**: [tuiboard](https://tuiboard.nazzareno.xyz/), a terminal kanban on plain markdown, and [hunk](https://hunk.dev/), a terminal diff viewer (both installed with Bun)
+- **Optional productivity/network tools**: [tuiboard](https://tuiboard.nazzareno.xyz/), a terminal kanban on plain markdown, [hunk](https://hunk.dev/), a terminal diff viewer (both installed with Bun), and [tailcat](https://github.com/tailscale/tailcat), netcat over Tailscale's data plane
 - **Networking**: SSH, tailscale
 - **Git**: Interactive config for user name/email, helpful aliases
 - **Browser**: w3m is a simple text-based broswer
@@ -50,6 +50,7 @@ And you'll be offered to setup:
 - Optional opencode-quota (OpenCode usage limits, offered when opencode is installed)
 - Optional tuiboard (terminal kanban on markdown)
 - Optional hunk (terminal diff viewer)
+- Optional tailcat (netcat over Tailscale's data plane)
 
 
 > Warning - Before you install Docker, make sure you consider the security implications and firewall incompatibilities of ufw on https://docs.docker.com/engine/install/debian/#firewall-limitations
@@ -97,6 +98,7 @@ Shippi-server provides:
  - [tldr](https://tldr.sh/)
  - [tuiboard](https://tuiboard.nazzareno.xyz/): alias `tb`
  - [hunk](https://hunk.dev/): review diffs with `hunk diff`
+ - [tailcat](https://github.com/tailscale/tailcat): `tailcat` prints a listening address; `tailcat <addr>` connects; `tailcat serve 8080` forwards a port
 
 ## Opencode-quota
 

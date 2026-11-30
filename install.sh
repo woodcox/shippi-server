@@ -239,6 +239,7 @@ run_installation() {
   section "Install optional tools..."
   install_optional_tuiboard
   install_optional_hunk
+  install_optional_tailcat
 
   # Setup Docker group with optional root level access
   install_docker
@@ -287,6 +288,7 @@ source "$INSTALLER_DIR/install/docker.sh"
 source "$INSTALLER_DIR/install/runtime.sh"
 source "$INSTALLER_DIR/install/config.sh"
 source "$INSTALLER_DIR/install/gh-binary.sh"
+source "$INSTALLER_DIR/install/tailcat.sh"
 source "$INSTALLER_DIR/install/ai-tools.sh"
 
 run_installation

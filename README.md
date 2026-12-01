@@ -66,6 +66,7 @@ Shippi-server provides:
  - `shippi-refresh`: Reinstall Shippi with initial configs
  - `shippi-ssh`: Add SSH key for remote access
  - `shippi-harden`: One-time security hardening — run `shippi-harden`; it asks for sudo once. Use `--dry-run` first to see the plan. See the security hardening section for further details
+ - `shippi-backup`: Back up home, Docker images and git repos to a drive
 
  - [opencode](https://opencode.ai/): alias `oc`
  - Claude: alias `cc=printf "\033[2J\033[3J\033[H" && claude --permission-mode bypassPermissions`
@@ -116,6 +117,30 @@ comparable percentage existed.
 
 Without the global install, `bunx --bun @slkiser/opencode-quota@latest show` does the same and
 also works while opencode is closed. In opencode `/quota` and the `/tokens_*` commands open the sidebar panel; the CLI above works without it, but reports whatever the cache last held. See [opencode-quota docs](https://github.com/slkiser/opencode-quota/blob/main/docs/readme/external-integration.md) for further info.
+
+## Backups
+
+`shippi-backup` mirrors `$HOME`, saves every Docker image plus container and
+volume metadata, bundles every git repo under `$HOME`, and writes a small
+system manifest to an external drive. It never needs sudo.
+
+```bash
+shippi-backup                                  # pick a mounted drive
+shippi-backup --dest /media/user/USB           # or name the drive directly
+shippi-backup --list                           # show candidate drives
+
+shippi-backup --dest /mnt/big --prune 3        # keep the 3 newest snapshots
+shippi-backup --verify /mnt/big/shippi-backup/<host>/<snapshot>
+```
+
+The first run copies everything, so it takes a while and needs roughly as much
+free space as `$HOME` uses. Later runs into the same drive are hardlinked
+deltas: unchanged files share their blocks with the previous snapshot, so each
+new snapshot only costs space for what changed. `--prune N` keeps the N newest
+snapshots (`0`, the default, deletes nothing), and `--verify` re-checks the
+saved checksums and git bundles. See
+`docs/research/2026-12-01-shippi-backup.md` for what is and is not covered and
+for a restore runbook.
 
 ## Security hardening
 

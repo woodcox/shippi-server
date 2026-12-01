@@ -1,0 +1,1170 @@
+#!/usr/bin/env bash
+#
+# shippi-backup - back this box up to an external drive.
+#
+# What it takes: a whole-$HOME rsync mirror, every Docker image plus the
+# container/volume metadata, every git repo as a portable bundle, and a small
+# system manifest. No sudo and no daemon: the same user that owns the data can
+# run it, because nothing here needs root and asking for a password in the
+# middle of a long copy is how a backup gets abandoned.
+#
+# The safety rules are the point:
+#   * Nothing is written or deleted outside <dest>/shippi-backup/.
+#   * A destination on the same filesystem as / is refused unless
+#     --allow-unmounted is passed. An unmounted USB path silently becomes a
+#     directory on the root filesystem, and the backup then fills the disk the
+#     box needs to run.
+#   * /, /boot*, /proc, /sys and any ancestor of $HOME are refused outright;
+#     a destination inside $HOME is allowed with a warning and excluded from
+#     the home snapshot.
+#   * Snapshots are never overwritten. A repeated run creates a new snapshot
+#     whose unchanged files are hardlinked to the previous one.
+set -euo pipefail
+
+VERSION="1.0.0"
+TOOL="shippi-backup"
+PROG="$(basename -- "$0")"
+
+# `git status` can refresh the index as an optional write. The backup must not
+# write outside <dest>/shippi-backup/, so ask git to skip optional locks.
+export GIT_OPTIONAL_LOCKS=0
+
+MODE="backup"
+DEST="${SHIPPI_BACKUP_DEST:-}"
+LABEL=""
+# 0 means "never delete": a backup tool should not throw away history until the
+# user asks for it.
+KEEP="${SHIPPI_BACKUP_KEEP:-0}"
+VERIFY_DIR=""
+ALLOW_UNMOUNTED=0
+FAST=0
+DRY_RUN=0
+ASSUME_YES=0
+WITH_VOLUMES=0
+HELPER_IMAGE="${SHIPPI_BACKUP_HELPER_IMAGE:-alpine:3}"
+
+STARTED="$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || date)"
+FINISHED=""
+WORK_TMP=""
+DEST_ABS=""
+HOME_ABS=""
+DEST_INSIDE_HOME=0
+FREE_BYTES=0
+EST_BYTES=0
+BACKUP_ROOT=""
+HOST_NAME=""
+HOST_DISPLAY=""
+HOST_DIR=""
+SNAP_NAME=""
+SNAP_DIR=""
+PREV_SNAPSHOT=""
+HOME_FILE_COUNT="unknown"
+HOME_BYTES="unknown"
+
+# Per-component status strings, consumed by MANIFEST.txt. skipped is not a
+# failure; FAILED is.
+declare -A STATUS=()
+WARNINGS=()
+
+usage() {
+  cat <<EOF
+Usage: $PROG [options]
+
+Back up \$HOME, Docker images and git repos to a mounted drive.
+
+  $PROG                          interactive: pick a mounted drive
+  $PROG --dest /media/user/USB   back up to that drive
+  $PROG --list                   candidate drives, one per line
+  $PROG --dest /mnt/big --prune 3
+  $PROG --verify <snapshot-dir>
+  $PROG --help
+
+Flags:
+  --dest PATH          destination mount point (or SHIPPI_BACKUP_DEST)
+  --list               print candidate drives as path<TAB>fstype<TAB>free
+  --label NAME         prefix the snapshot name with NAME
+  --prune N            keep the N newest snapshots, 0 = never delete (default)
+  --verify DIR         verify an existing snapshot and exit
+  --allow-unmounted    allow a destination on the same filesystem as /
+  --with-volumes       also export Docker volume contents (pulls a helper image)
+  --fast               skip the second rsync verification pass
+  --dry-run            print the plan and write nothing
+  --yes                do not ask; also allows a run when free space looks tight
+  --help               show this help
+
+Environment:
+  SHIPPI_BACKUP_DEST        same as --dest
+  SHIPPI_BACKUP_KEEP        same as --prune
+  SHIPPI_BACKUP_HELPER_IMAGE  image used for --with-volumes (default alpine:3)
+
+Exit codes: 0 fully ok; 1 backup completed but a component failed;
+2 usage or destination error, nothing written.
+EOF
+}
+
+say() {
+  printf '%s\n' "$*"
+}
+
+warn() {
+  printf '%s: warning: %s\n' "$PROG" "$*" >&2
+}
+
+err() {
+  printf '%s: error: %s\n' "$PROG" "$*" >&2
+}
+
+cleanup() {
+  if [[ -n ${WORK_TMP:-} && -d ${WORK_TMP:-} ]]; then
+    rm -rf -- "$WORK_TMP"
+  fi
+}
+trap cleanup EXIT
+
+# ---------------------------------------------------------------------------
+# Argument handling
+# ---------------------------------------------------------------------------
+
+parse_args() {
+  while (( $# )); do
+    case "$1" in
+      --dest)
+        [[ $# -ge 2 ]] || { err "--dest needs a path"; usage >&2; exit 2; }
+        DEST="$2"
+        shift 2
+        ;;
+      --dest=*)
+        DEST="${1#*=}"
+        shift
+        ;;
+      --list)
+        MODE="list"
+        shift
+        ;;
+      --label)
+        [[ $# -ge 2 ]] || { err "--label needs a name"; usage >&2; exit 2; }
+        LABEL="$2"
+        shift 2
+        ;;
+      --label=*)
+        LABEL="${1#*=}"
+        shift
+        ;;
+      --prune)
+        [[ $# -ge 2 ]] || { err "--prune needs a number"; usage >&2; exit 2; }
+        KEEP="$2"
+        shift 2
+        ;;
+      --prune=*)
+        KEEP="${1#*=}"
+        shift
+        ;;
+      --verify)
+        [[ $# -ge 2 ]] || { err "--verify needs a snapshot directory"; usage >&2; exit 2; }
+        MODE="verify"
+        VERIFY_DIR="$2"
+        shift 2
+        ;;
+      --verify=*)
+        MODE="verify"
+        VERIFY_DIR="${1#*=}"
+        shift
+        ;;
+      --allow-unmounted)
+        ALLOW_UNMOUNTED=1
+        shift
+        ;;
+      --with-volumes)
+        WITH_VOLUMES=1
+        shift
+        ;;
+      --fast)
+        FAST=1
+        shift
+        ;;
+      --dry-run)
+        DRY_RUN=1
+        shift
+        ;;
+      --yes)
+        ASSUME_YES=1
+        shift
+        ;;
+      --help|-h)
+        MODE="help"
+        shift
+        ;;
+      *)
+        err "unknown option: $1"
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
+
+  # A label is a filename prefix in the end, so only filename characters may
+  # survive.
+  LABEL="${LABEL//[^A-Za-z0-9._-]/_}"
+
+  [[ $KEEP =~ ^[0-9]+$ ]] || {
+    err "--prune/SHIPPI_BACKUP_KEEP must be a non-negative integer"
+    usage >&2
+    exit 2
+  }
+  KEEP=$((10#$KEEP))
+}
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+human_bytes() {
+  local b="${1:-0}"
+  if (( b >= 1099511627776 )); then
+    printf '%d.%d TiB' $((b / 1099511627776)) $(((b % 1099511627776) * 10 / 1099511627776))
+  elif (( b >= 1073741824 )); then
+    printf '%d.%d GiB' $((b / 1073741824)) $(((b % 1073741824) * 10 / 1073741824))
+  elif (( b >= 1048576 )); then
+    printf '%d.%d MiB' $((b / 1048576)) $(((b % 1048576) * 10 / 1048576))
+  elif (( b >= 1024 )); then
+    printf '%d.%d KiB' $((b / 1024)) $(((b % 1024) * 10 / 1024))
+  else
+    printf '%d B' "$b"
+  fi
+}
+
+# /proc/mounts escapes spaces, tabs and newlines as \040, \011, \012.
+decode_mount_field() {
+  printf '%b' "$1"
+}
+
+free_bytes() {
+  local path="$1" out
+  out="$(df -B1 --output=avail -- "$path" 2>/dev/null | tail -n 1 | tr -d '[:space:]')" || return 1
+  [[ $out =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$out"
+}
+
+nearest_existing() {
+  local p="$1" parent
+  [[ $p == /* ]] || p="$(pwd)/$p"
+  while [[ ! -e $p ]]; do
+    parent="$(dirname -- "$p")"
+    [[ $parent == "$p" ]] && break
+    p="$parent"
+  done
+  printf '%s\n' "$p"
+}
+
+dir_bytes() {
+  local dir="$1" b
+  if [[ ! -d $dir ]]; then
+    printf '0\n'
+    return 0
+  fi
+  b="$(du -s -B1 -- "$dir" 2>/dev/null | awk '{print $1}' | head -n 1)" || b=0
+  [[ $b =~ ^[0-9]+$ ]] || b=0
+  printf '%s\n' "$b"
+}
+
+# Candidate drives come from the live mount table, not from a guess about
+# /media. Empty output is a valid answer.
+list_candidates() {
+  local dev mnt fstype rest free
+  local -a rows=()
+  while read -r dev mnt fstype rest; do
+    mnt="$(decode_mount_field "$mnt")"
+    case "$fstype" in
+      ext4|ext2|ext3|vfat|exfat|ntfs|ntfs3|xfs|btrfs|f2fs) ;;
+      *) continue ;;
+    esac
+    case "$mnt" in
+      /|/boot*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run/lock*|/var/lib/docker|/var/lib/docker/*|/snap|/snap/*)
+        continue
+        ;;
+    esac
+    free="$(free_bytes "$mnt")" || continue
+    rows+=("$(printf '%s\t%s\t%s' "$mnt" "$fstype" "$free")")
+  done < /proc/mounts
+  if (( ${#rows[@]} )); then
+    printf '%s\n' "${rows[@]}" | sort
+  fi
+}
+
+# Snapshot directories for this host, newest first. The trailing 19 characters
+# of the name are the timestamp, so a --label prefix does not disturb the order.
+list_snapshots_desc() {
+  local hostdir="$1" d base key
+  local -a pairs=()
+  [[ -d $hostdir ]] || return 0
+  while IFS= read -r -d '' d; do
+    [[ -f "$d/.shippi-snapshot" ]] || continue
+    base="${d##*/}"
+    key="${base: -19}"
+    pairs+=("$(printf '%s\t%s' "$key" "$d")")
+  done < <(find "$hostdir" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null)
+  if (( ${#pairs[@]} )); then
+    printf '%s\n' "${pairs[@]}" | sort -t$'\t' -k1,1r -k2,2r | cut -f2-
+  fi
+}
+
+status_ok() {
+  STATUS["$1"]="ok"
+}
+
+status_skip() {
+  STATUS["$1"]="skipped: $2"
+}
+
+status_fail() {
+  STATUS["$1"]="FAILED: $2"
+}
+
+# ---------------------------------------------------------------------------
+# Destination selection and safety checks
+# ---------------------------------------------------------------------------
+
+choose_destination() {
+  local candidates chosen
+  candidates="$(list_candidates)"
+  if [[ -z $candidates ]]; then
+    err "no candidate drives found; pass --dest PATH"
+    return 1
+  fi
+  if ! command -v gum >/dev/null 2>&1; then
+    err "gum is required to pick a drive interactively; pass --dest PATH"
+    printf '%s\n' "$candidates" >&2
+    return 1
+  fi
+  chosen="$(printf '%s\n' "$candidates" | cut -f1 | gum choose --header "Choose a backup drive")" || return 1
+  [[ -n $chosen ]] || return 1
+  DEST="$chosen"
+  return 0
+}
+
+validate_destination() {
+  local dest="$1" anchor dest_dev root_dev
+
+  [[ -n $dest ]] || {
+    err "no destination given"
+    return 1
+  }
+
+  DEST_ABS="$(realpath -m -- "$dest")" || {
+    err "could not resolve destination: $dest"
+    return 1
+  }
+  HOME_ABS="$(realpath -m -- "$HOME")" || {
+    err "could not resolve \$HOME: $HOME"
+    return 1
+  }
+
+  case "$DEST_ABS" in
+    /|/boot|/boot/*|/proc|/proc/*|/sys|/sys/*)
+      err "refusing destination $DEST_ABS"
+      return 1
+      ;;
+  esac
+
+  # An ancestor includes $HOME itself: copying a home into itself is not a
+  # backup, and pruning there is one path mistake away from deleting data.
+  if [[ $HOME_ABS == "$DEST_ABS" || $HOME_ABS == "$DEST_ABS"/* ]]; then
+    err "refusing destination $DEST_ABS: it is an ancestor of \$HOME ($HOME_ABS)"
+    return 1
+  fi
+
+  if [[ $DEST_ABS == "$HOME_ABS"/* ]]; then
+    DEST_INSIDE_HOME=1
+    warn "destination is inside \$HOME; it will be excluded from the home snapshot"
+  else
+    DEST_INSIDE_HOME=0
+  fi
+
+  anchor="$(nearest_existing "$DEST_ABS")"
+  dest_dev="$(stat -c %d -- "$anchor" 2>/dev/null)" || {
+    err "cannot stat destination anchor $anchor"
+    return 1
+  }
+  root_dev="$(stat -c %d -- / 2>/dev/null)" || {
+    err "cannot stat /"
+    return 1
+  }
+  if [[ $dest_dev == "$root_dev" && $ALLOW_UNMOUNTED -eq 0 ]]; then
+    err "destination $DEST_ABS is on the same filesystem as / (drive not mounted?)"
+    err "mount the drive, or pass --allow-unmounted if this is intentional"
+    return 1
+  fi
+
+  FREE_BYTES="$(free_bytes "$anchor")" || {
+    err "cannot determine free space for $anchor"
+    return 1
+  }
+  if (( FREE_BYTES < 1073741824 )); then
+    err "destination has less than 1 GiB free ($(human_bytes "$FREE_BYTES"))"
+    return 1
+  fi
+
+  return 0
+}
+
+check_source_space() {
+  local est answer
+  local -a du_args=(-s -B1)
+  # When the destination is inside $HOME, `du` would otherwise count the
+  # previous backup as source data and demand far more space than the copy
+  # needs.
+  if (( DEST_INSIDE_HOME )); then
+    du_args+=(--exclude="$DEST_ABS")
+  fi
+  est="$(du "${du_args[@]}" -- "$HOME" 2>/dev/null | awk '{print $1}' | head -n 1)" || est=0
+  [[ $est =~ ^[0-9]+$ ]] || est=0
+  EST_BYTES="$est"
+
+  if (( EST_BYTES > 0 && FREE_BYTES < EST_BYTES )); then
+    warn "estimated source size $(human_bytes "$EST_BYTES") exceeds free space $(human_bytes "$FREE_BYTES")"
+    if (( ASSUME_YES )); then
+      return 0
+    fi
+    if [[ ! -t 0 ]]; then
+      err "not enough free space and stdin is not a TTY; re-run with --yes to proceed"
+      return 1
+    fi
+    if command -v gum >/dev/null 2>&1; then
+      gum confirm "Continue even though the drive may fill up?" || return 1
+    else
+      printf 'Continue anyway? [y/N] ' >&2
+      IFS= read -r answer </dev/tty || return 1
+      [[ $answer =~ ^[Yy] ]] || return 1
+    fi
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Components
+# ---------------------------------------------------------------------------
+
+home_component() {
+  local dest="$SNAP_DIR/home"
+  local exclude="$WORK_TMP/home-exclude.txt"
+  local log="$WORK_TMP/home-rsync.log"
+  local verify_log="$WORK_TMP/home-verify.log"
+  local rel
+
+  if ! mkdir -p -- "$dest" 2>/dev/null; then
+    status_fail home "could not create $dest"
+    return 1
+  fi
+
+  {
+    printf '%s\n' '# Generated by shippi-backup. Patterns are relative to $HOME.'
+    printf '%s\n' '/.cache/'
+    printf '%s\n' '/.npm/_cacache/'
+    printf '%s\n' '/go/pkg/mod/'
+    printf '%s\n' '**/node_modules/'
+    printf '%s\n' '/.hermes/cache/'
+    printf '%s\n' '/.local/share/Trash/'
+    printf '%s\n' '/.bun/install/cache/'
+    printf '%s\n' 'lost+found/'
+    printf '%s\n' '*.sock'
+    printf '%s\n' '*.tmp'
+    if (( DEST_INSIDE_HOME )); then
+      rel="${DEST_ABS#"$HOME_ABS"/}"
+      rel="${rel%/}"
+      printf '/%s/\n' "$rel"
+      printf '/%s\n' "$rel"
+    fi
+  } >"$exclude" || {
+    status_fail home "could not write the rsync exclude file"
+    return 1
+  }
+
+  local -a base=(rsync -aHAX --numeric-ids --delete --partial --exclude-from="$exclude")
+  local -a copy_args=("${base[@]}" --stats)
+  local -a verify_args=("${base[@]}" --dry-run --itemize-changes --link-dest="$dest")
+
+  if [[ -n $PREV_SNAPSHOT && -d "$PREV_SNAPSHOT/home" ]]; then
+    copy_args+=(--link-dest="$PREV_SNAPSHOT/home")
+  fi
+
+  if ! "${copy_args[@]}" -- "$HOME/" "$dest/" >"$log" 2>&1; then
+    status_fail home "rsync failed (last lines: $(tail -n 3 "$log" 2>/dev/null | tr '\n' ' '))"
+    return 1
+  fi
+
+  HOME_FILE_COUNT="$(sed -n 's/^Number of files: \([0-9][0-9,]*\).*/\1/p' "$log" | tr -d ',' | head -n 1)"
+  HOME_BYTES="$(sed -n 's/^Total file size: \([0-9][0-9,]*\).*/\1/p' "$log" | tr -d ',' | head -n 1)"
+  [[ -n $HOME_FILE_COUNT ]] || HOME_FILE_COUNT="unknown"
+  [[ -n $HOME_BYTES ]] || HOME_BYTES="unknown"
+
+  if (( ! FAST )); then
+    if ! "${verify_args[@]}" -- "$HOME/" "$dest/" >"$verify_log" 2>&1; then
+      status_fail home "verification rsync failed (last lines: $(tail -n 3 "$verify_log" 2>/dev/null | tr '\n' ' '))"
+      return 1
+    fi
+    if grep -qE '^[<>ch.*][fdLDS]' "$verify_log"; then
+      local n
+      n="$(grep -cE '^[<>ch.*][fdLDS]' "$verify_log" || true)"
+      status_fail home "verification found $n changed path(s) after the copy"
+      return 1
+    fi
+  fi
+
+  status_ok home
+  return 0
+}
+
+docker_component() {
+  if ! command -v docker >/dev/null 2>&1; then
+    status_skip docker "no docker binary"
+    return 0
+  fi
+  if ! docker info >/dev/null 2>&1; then
+    status_fail docker "docker info failed (daemon unreachable or no permission)"
+    return 1
+  fi
+
+  local dir="$SNAP_DIR/docker"
+  local failed=0
+  local container_q volume_q listing id ref short out safe
+  local -a container_ids=()
+  local -a volume_names=()
+  declare -A refs=()
+
+  if ! mkdir -p -- "$dir/images" 2>/dev/null; then
+    status_fail docker "could not create $dir"
+    return 1
+  fi
+
+  # Metadata first: it is small, always applicable, and tells a restore what
+  # the images and volumes belonged to even if an image archive fails.
+  container_q="$(docker ps -aq 2>/dev/null)" || failed=1
+  if [[ -n $container_q ]]; then
+    mapfile -t container_ids <<<"$container_q"
+    if ! docker inspect "${container_ids[@]}" >"$dir/containers.json" 2>/dev/null; then
+      printf '[]\n' >"$dir/containers.json"
+      failed=1
+    fi
+  else
+    printf '[]\n' >"$dir/containers.json"
+  fi
+
+  volume_q="$(docker volume ls -q 2>/dev/null)" || failed=1
+  if [[ -n $volume_q ]]; then
+    mapfile -t volume_names <<<"$volume_q"
+    if ! docker volume inspect "${volume_names[@]}" >"$dir/volumes.json" 2>/dev/null; then
+      printf '[]\n' >"$dir/volumes.json"
+      failed=1
+    fi
+  else
+    printf '[]\n' >"$dir/volumes.json"
+  fi
+
+  docker ps -a >"$dir/containers.txt" 2>/dev/null || { : >"$dir/containers.txt"; failed=1; }
+  docker volume ls >"$dir/volumes.txt" 2>/dev/null || { : >"$dir/volumes.txt"; failed=1; }
+  docker system df >"$dir/disk.txt" 2>/dev/null || { : >"$dir/disk.txt"; failed=1; }
+  docker network ls >"$dir/network.txt" 2>/dev/null || { : >"$dir/network.txt"; failed=1; }
+  docker info >"$dir/info.txt" 2>/dev/null || { : >"$dir/info.txt"; failed=1; }
+
+  listing="$(docker image ls --no-trunc --format '{{.ID}}\t{{.Repository}}:{{.Tag}}' 2>/dev/null)" || {
+    listing=""
+    failed=1
+  }
+
+  while IFS=$'\t' read -r id ref; do
+    [[ -n $id ]] || continue
+    refs["$id"]="${refs[$id]:-}${ref}"$'\n'
+  done <<<"$listing"
+
+  for id in "${!refs[@]}"; do
+    local -a tags=()
+    short="${id#sha256:}"
+    short="${short:0:12}"
+    while IFS= read -r ref; do
+      [[ -n $ref ]] || continue
+      case "$ref" in
+        '<none>:<none>'|'<none>:'*) continue ;;
+      esac
+      tags+=("$ref")
+    done <<<"${refs[$id]}"
+
+    # A dangling-only image has no usable tag, and `docker save` on a bare ID
+    # writes an archive with "RepoTags": null: it loads back untagged, which is
+    # not a restore. Save by tag (all of them, so every name comes back).
+    (( ${#tags[@]} )) || continue
+
+    safe="${tags[0]//\//_}"
+    safe="${safe//:/_}"
+    safe="${safe//@/_}"
+    safe="${safe//[^A-Za-z0-9._-]/_}"
+    [[ -n $safe ]] || safe="image"
+    out="$dir/images/${safe}-${short}.tar.gz"
+
+    # An image ID pins its content, so an archive with the same name in the
+    # previous snapshot is the same bytes. Hardlinking it keeps every snapshot
+    # a full restore point without paying for 4 GB of images on each run.
+    if [[ -n $PREV_SNAPSHOT && -f "$PREV_SNAPSHOT/docker/images/${safe}-${short}.tar.gz" ]] &&
+      ln "$PREV_SNAPSHOT/docker/images/${safe}-${short}.tar.gz" "$out" 2>/dev/null; then
+      continue
+    fi
+
+    if docker save "${tags[@]}" 2>/dev/null | gzip -1 >"$out"; then
+      if ! gzip -t "$out" 2>/dev/null; then
+        rm -f -- "$out"
+        failed=1
+      fi
+    else
+      rm -f -- "$out"
+      failed=1
+    fi
+  done
+
+  # Volume contents need a helper image because the host user cannot read
+  # /var/lib/docker. Off by default: it pulls an image and can be slow.
+  if (( WITH_VOLUMES )); then
+    if mkdir -p -- "$dir/volumes" 2>/dev/null; then
+      local vol volsafe
+      for vol in "${volume_names[@]}"; do
+        [[ -n $vol ]] || continue
+        volsafe="${vol//[^A-Za-z0-9._-]/_}"
+        if ! docker run --rm --network none \
+          -v "$vol:/data:ro" \
+          -v "$dir/volumes:/backup" \
+          "$HELPER_IMAGE" tar -czf "/backup/$volsafe.tar.gz" -C /data . \
+          >/dev/null 2>>"$WORK_TMP/docker-volumes.log"; then
+          warn "volume $vol: export failed (see MANIFEST.txt)"
+          WARNINGS+=("volume $vol: export failed")
+        fi
+      done
+    else
+      warn "could not create $dir/volumes"
+      WARNINGS+=("could not create the volumes directory")
+    fi
+  fi
+
+  if (( failed )); then
+    status_fail docker "one or more metadata or image steps failed"
+    return 1
+  fi
+  status_ok docker
+  return 0
+}
+
+find_home_repos() {
+  local gitpath p
+  local -a prune_paths=(
+    "$HOME/.cache"
+    "$HOME/.npm/_cacache"
+    "$HOME/go/pkg/mod"
+    "$HOME/.hermes/cache"
+    "$HOME/.local/share/Trash"
+    "$HOME/.bun/install/cache"
+  )
+  local -a expr=()
+  for p in "${prune_paths[@]}"; do
+    (( ${#expr[@]} )) && expr+=(-o)
+    expr+=(-path "$p")
+  done
+  if (( DEST_INSIDE_HOME )); then
+    expr+=(-o -path "$DEST_ABS")
+  fi
+
+  # Prune the cache trees during the walk, not after it: node_modules and the
+  # package caches can contain tens of thousands of entries and nothing worth
+  # bundling. The case filter below stays as a second line of defence.
+  while IFS= read -r -d '' gitpath; do
+    p="${gitpath%/.git}"
+    [[ -n $p ]] || continue
+    case "$p" in
+      "$HOME/.cache"|"$HOME/.cache/"*|\
+      "$HOME/.npm/_cacache"|"$HOME/.npm/_cacache/"*|\
+      "$HOME/go/pkg/mod"|"$HOME/go/pkg/mod/"*|\
+      "$HOME/node_modules"|"$HOME/node_modules/"*|*/node_modules|*/node_modules/*|\
+      "$HOME/.hermes/cache"|"$HOME/.hermes/cache/"*|\
+      "$HOME/.local/share/Trash"|"$HOME/.local/share/Trash/"*|\
+      "$HOME/.bun/install/cache"|"$HOME/.bun/install/cache/"*)
+        continue
+        ;;
+    esac
+    if (( DEST_INSIDE_HOME )); then
+      case "$p" in
+        "$DEST_ABS"|"$DEST_ABS/"*) continue ;;
+      esac
+    fi
+    printf '%s\0' "$p"
+  done < <(find "$HOME" \( "${expr[@]}" -o -name node_modules \) -prune -o -name .git -prune -print0 2>/dev/null)
+}
+
+repos_component() {
+  local outdir="$SNAP_DIR/repos"
+  local -a repos=()
+  local repo rel safe bundle branch head dirty failed=0
+
+  if ! mkdir -p -- "$outdir" 2>/dev/null; then
+    status_fail repos "could not create $outdir"
+    return 1
+  fi
+
+  mapfile -d '' -t repos < <(find_home_repos)
+
+  if (( ${#repos[@]} == 0 )); then
+    status_skip repos "no git repositories under \$HOME"
+    return 0
+  fi
+
+  : >"$outdir/repos.txt"
+
+  for repo in "${repos[@]}"; do
+    rel="${repo#"$HOME"/}"
+    if [[ $rel == "$repo" || -z $rel ]]; then
+      rel="HOME"
+    fi
+    safe="${rel//\//__}"
+    bundle="$outdir/${safe}.bundle"
+
+    if ! git -C "$repo" bundle create "$bundle" --all >/dev/null 2>>"$WORK_TMP/repos.log"; then
+      rm -f -- "$bundle"
+      failed=1
+      printf 'path: %s\n  bundle: FAILED to create\n\n' "$rel" >>"$outdir/repos.txt"
+      continue
+    fi
+
+    # A bundle that cannot be verified is not a backup. Check it now, while
+    # the repo is still on the box.
+    if ! git -C "$repo" bundle verify "$bundle" >/dev/null 2>>"$WORK_TMP/repos.log"; then
+      failed=1
+      printf 'path: %s\n  bundle: FAILED verification\n\n' "$rel" >>"$outdir/repos.txt"
+      continue
+    fi
+
+    branch="$(git -C "$repo" rev-parse --abbrev-ref HEAD 2>/dev/null || printf '?')"
+    head="$(git -C "$repo" log -1 --format='%H %s' 2>/dev/null || printf 'no commits')"
+    dirty="$(git -C "$repo" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+    {
+      printf 'path: %s\n' "$rel"
+      printf '  bundle: %s\n' "${safe}.bundle"
+      printf '  branch: %s\n' "$branch"
+      printf '  head: %s\n' "$head"
+      printf '  uncommitted: %s change(s) (uncommitted work is only in home/)\n\n' "$dirty"
+    } >>"$outdir/repos.txt"
+  done
+
+  if (( failed )); then
+    status_fail repos "one or more bundles failed to create or verify"
+    return 1
+  fi
+  status_ok repos
+  return 0
+}
+
+system_component() {
+  local dir="$SNAP_DIR/system"
+
+  if ! mkdir -p -- "$dir" 2>/dev/null; then
+    status_fail system "could not create $dir"
+    return 1
+  fi
+
+  { hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || printf 'unknown\n'; } >"$dir/host.txt" 2>/dev/null || true
+
+  if [[ -r /etc/os-release ]]; then
+    cp /etc/os-release "$dir/os-release.txt" 2>/dev/null || : >"$dir/os-release.txt"
+  else
+    printf '# /etc/os-release is not readable\n' >"$dir/os-release.txt"
+  fi
+
+  if command -v dpkg >/dev/null 2>&1; then
+    dpkg --get-selections >"$dir/dpkg-selections.txt" 2>/dev/null || : >"$dir/dpkg-selections.txt"
+  else
+    printf '# dpkg is not installed\n' >"$dir/dpkg-selections.txt"
+  fi
+
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl list-unit-files --state=enabled --no-pager --no-legend \
+      >"$dir/enabled-services.txt" 2>/dev/null || : >"$dir/enabled-services.txt"
+  else
+    printf '# systemctl is not installed\n' >"$dir/enabled-services.txt"
+  fi
+
+  # An absent crontab is normal, not a failure.
+  if command -v crontab >/dev/null 2>&1; then
+    if ! crontab -l >"$dir/cron.txt" 2>/dev/null; then
+      printf '# no crontab for %s\n' "$(id -un 2>/dev/null || printf 'this user')" >"$dir/cron.txt"
+    fi
+  else
+    printf '# crontab is not installed\n' >"$dir/cron.txt"
+  fi
+
+  if [[ -r /etc/fstab ]]; then
+    cp /etc/fstab "$dir/fstab.txt" 2>/dev/null || : >"$dir/fstab.txt"
+  else
+    printf '# /etc/fstab is not readable\n' >"$dir/fstab.txt"
+  fi
+
+  if command -v lsblk >/dev/null 2>&1; then
+    lsblk -J >"$dir/lsblk.txt" 2>/dev/null || : >"$dir/lsblk.txt"
+  else
+    printf '# lsblk is not installed\n' >"$dir/lsblk.txt"
+  fi
+
+  df -h >"$dir/df.txt" 2>/dev/null || : >"$dir/df.txt"
+
+  status_ok system
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Manifest and checksums
+# ---------------------------------------------------------------------------
+
+write_manifest() {
+  local manifest="$SNAP_DIR/MANIFEST.txt"
+  local tmp="$WORK_TMP/MANIFEST.txt"
+  local name bytes total=0
+
+  FINISHED="$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || date)"
+
+  {
+    printf '%s %s\n' "$TOOL" "$VERSION"
+    printf 'hostname: %s\n' "$HOST_DISPLAY"
+    printf 'started: %s\n' "$STARTED"
+    printf 'finished: %s\n' "$FINISHED"
+    printf 'destination: %s\n' "$DEST_ABS"
+    printf 'snapshot: %s\n' "$SNAP_DIR"
+    printf '\n'
+    printf 'home:\n'
+    printf '  files: %s\n' "$HOME_FILE_COUNT"
+    printf '  bytes: %s\n' "$HOME_BYTES"
+    printf '\n'
+    printf 'components:\n'
+    for name in home docker repos system; do
+      printf '  %s: %s\n' "$name" "${STATUS[$name]:-unknown}"
+    done
+
+    if (( ${#WARNINGS[@]} )); then
+      printf '\nwarnings:\n'
+      local w
+      for w in "${WARNINGS[@]}"; do
+        printf '  - %s\n' "$w"
+      done
+    fi
+
+    printf '\narchives:\n'
+    for name in docker/images docker/volumes repos system; do
+      bytes="$(dir_bytes "$SNAP_DIR/$name")"
+      total=$((total + bytes))
+      printf '  %-16s %s (%s bytes)\n' "$name" "$(human_bytes "$bytes")" "$bytes"
+    done
+    printf '  %-16s %s (%s bytes)\n' "total" "$(human_bytes "$total")" "$total"
+
+    printf '\nrestore: see docs/research/2026-12-01-shippi-backup.md in the shippi-server repo\n'
+  } >"$tmp" || return 1
+
+  mv -f -- "$tmp" "$manifest"
+}
+
+write_checksums() {
+  local snap="$SNAP_DIR"
+  local tmp="$WORK_TMP/CHECKSUMS.sha256"
+  local f
+  local -a rel=()
+
+  while IFS= read -r -d '' f; do
+    rel+=("${f#"$snap"/}")
+  done < <(find "$snap/docker" "$snap/repos" "$snap/system" -type f -print0 2>/dev/null | sort -z)
+  rel+=("MANIFEST.txt")
+
+  {
+    printf '%s\n' '# CHECKSUMS.sha256 - paths are relative to this snapshot directory.'
+    printf '%s\n' '# The home/ tree is deliberately not hashed: walking every file a second'
+    printf '%s\n' '# time costs more than the backup itself. Correctness there is checked by'
+    printf '%s\n' '# the second rsync dry-run pass during the backup instead.'
+    ( cd "$snap" && sha256sum -- "${rel[@]}" )
+  } >"$tmp" || return 1
+
+  mv -f -- "$tmp" "$snap/CHECKSUMS.sha256"
+}
+
+# ---------------------------------------------------------------------------
+# Pruning and latest pointer
+# ---------------------------------------------------------------------------
+
+prune_snapshots() {
+  local keep="$1" hostdir="$2"
+  local -a snaps=()
+  local i
+
+  (( keep == 0 )) && return 0
+  mapfile -t snaps < <(list_snapshots_desc "$hostdir")
+  (( ${#snaps[@]} <= keep )) && return 0
+
+  for (( i = keep; i < ${#snaps[@]}; i++ )); do
+    # Never delete the snapshot this run just made, even if the clock moved
+    # backwards and its timestamp is not in the top N.
+    if [[ "${snaps[i]}" == "$SNAP_DIR" ]]; then
+      continue
+    fi
+    case "${snaps[i]}" in
+      "$BACKUP_ROOT"/*)
+        # Re-check the marker immediately before deleting: a directory that
+        # is not ours must survive even if it appeared in the list.
+        if [[ -f "${snaps[i]}/.shippi-snapshot" ]]; then
+          if ! rm -rf -- "${snaps[i]}"; then
+            warn "could not remove old snapshot ${snaps[i]}"
+          fi
+        fi
+        ;;
+      *)
+        warn "refusing to remove ${snaps[i]}: outside $BACKUP_ROOT"
+        ;;
+    esac
+  done
+  return 0
+}
+
+set_latest() {
+  local hostdir="$1" name="$2"
+  if [[ -e "$hostdir/latest" && ! -L "$hostdir/latest" ]]; then
+    warn "$hostdir/latest exists and is not a symlink; leaving it alone"
+    return 0
+  fi
+  ln -sfn -- "$name" "$hostdir/latest" || warn "could not update $hostdir/latest"
+}
+
+# ---------------------------------------------------------------------------
+# Verification mode
+# ---------------------------------------------------------------------------
+
+verify_snapshot() {
+  local dir="${1%/}"
+  local hash_out hash_rc=0 ok=0 bad=0 bundle tmp
+  local bundles=()
+
+  if [[ -z $dir || ! -d $dir ]]; then
+    err "not a snapshot directory: $dir"
+    exit 2
+  fi
+  if [[ ! -f "$dir/CHECKSUMS.sha256" ]]; then
+    err "missing CHECKSUMS.sha256 in $dir"
+    exit 1
+  fi
+
+  hash_out="$( cd "$dir" && sha256sum -c CHECKSUMS.sha256 2>&1 )" || hash_rc=$?
+  printf '%s\n' "$hash_out"
+
+  ok="$(printf '%s\n' "$hash_out" | grep -c ': OK$' || true)"
+  bad="$(printf '%s\n' "$hash_out" | grep -cE ': FAILED' || true)"
+  if (( hash_rc != 0 && bad == 0 )); then
+    bad=1
+  fi
+
+  shopt -s nullglob
+  bundles=("$dir"/repos/*.bundle)
+  shopt -u nullglob
+
+  if (( ${#bundles[@]} )); then
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/shippi-verify.XXXXXX")" || {
+      err "could not create a temporary git repository"
+      exit 1
+    }
+    git init -q "$tmp" >/dev/null 2>&1 || true
+    for bundle in "${bundles[@]}"; do
+      if git -C "$tmp" bundle verify -- "$bundle" >/dev/null 2>&1; then
+        printf '%s: bundle OK\n' "${bundle#"$dir"/}"
+        ok=$((ok + 1))
+      else
+        printf '%s: bundle FAILED\n' "${bundle#"$dir"/}"
+        bad=$((bad + 1))
+      fi
+    done
+    rm -rf -- "$tmp"
+  else
+    printf 'repos: no bundles to verify\n'
+  fi
+
+  printf 'verify: %d ok, %d failed\n' "$ok" "$bad"
+  (( bad == 0 )) && return 0 || return 1
+}
+
+# ---------------------------------------------------------------------------
+# Backup run
+# ---------------------------------------------------------------------------
+
+print_plan() {
+  say "$TOOL $VERSION"
+  say "  destination : $DEST_ABS"
+  say "  backup root : $BACKUP_ROOT"
+  say "  snapshot    : $SNAP_DIR"
+  say "  home        : $HOME -> $SNAP_DIR/home"
+  if [[ -n $PREV_SNAPSHOT ]]; then
+    say "  link-dest   : $PREV_SNAPSHOT/home"
+  else
+    say "  link-dest   : none (first snapshot of this host)"
+  fi
+  say "  docker      : images + container/volume metadata$( (( WITH_VOLUMES )) && printf ' + volume contents' )"
+  say "  repos       : git bundles under \$HOME"
+  say "  system      : host, packages, services, cron, fstab, lsblk, df"
+  say "  prune       : $KEEP (0 = never delete)"
+  say "  verify home : $( (( FAST )) && printf 'skipped (--fast)' || printf 'yes' )"
+  say "Dry run: nothing written."
+}
+
+run_backup() {
+  local ts host_raw
+
+  BACKUP_ROOT="$DEST_ABS/shippi-backup"
+  host_raw="$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || printf 'unknown-host')"
+  HOST_DISPLAY="${host_raw%%$'\n'*}"
+  HOST_NAME="${HOST_DISPLAY//[^A-Za-z0-9._-]/_}"
+  [[ -n $HOST_NAME ]] || HOST_NAME="unknown-host"
+  HOST_DIR="$BACKUP_ROOT/$HOST_NAME"
+
+  ts="$(date '+%Y-%m-%dT%H-%M-%S')"
+  SNAP_NAME="${LABEL:+$LABEL-}$ts"
+  SNAP_DIR="$HOST_DIR/$SNAP_NAME"
+
+  PREV_SNAPSHOT=""
+  if [[ -d $HOST_DIR ]]; then
+    PREV_SNAPSHOT="$(list_snapshots_desc "$HOST_DIR" | head -n 1 || true)"
+  fi
+
+  if (( DRY_RUN )); then
+    print_plan
+    return 0
+  fi
+
+  # Fail before writing anything if this exact snapshot name is taken. Never
+  # overwrite a backup.
+  if [[ -e $SNAP_DIR ]]; then
+    err "snapshot already exists: $SNAP_DIR"
+    exit 2
+  fi
+
+  if ! mkdir -p -- "$HOST_DIR" 2>/dev/null; then
+    err "could not create $HOST_DIR"
+    exit 2
+  fi
+  if ! mkdir -- "$SNAP_DIR" 2>/dev/null; then
+    err "could not create $SNAP_DIR"
+    exit 2
+  fi
+
+  # This marker is what --prune trusts. Write it before anything else so a
+  # half-finished snapshot is still recognisably ours.
+  : >"$SNAP_DIR/.shippi-snapshot" || {
+    err "could not write $SNAP_DIR/.shippi-snapshot"
+    exit 2
+  }
+
+  WORK_TMP="$BACKUP_ROOT/.tmp.$$"
+  if ! mkdir -p -- "$WORK_TMP" 2>/dev/null; then
+    err "could not create $WORK_TMP"
+    exit 2
+  fi
+
+  {
+    printf 'hostname: %s\n' "$HOST_DISPLAY"
+    printf 'created: %s\n' "$STARTED"
+  } >"$BACKUP_ROOT/.shippi-backup-target" 2>/dev/null || warn "could not write the target marker"
+
+  say "$TOOL $VERSION -> $SNAP_DIR"
+
+  # A component that returns non-zero sets FAILED and does not stop the rest.
+  if home_component; then :; fi
+  if docker_component; then :; fi
+  if repos_component; then :; fi
+  if system_component; then :; fi
+
+  local component failed=0
+  if ! write_manifest; then
+    warn "could not write MANIFEST.txt"
+    failed=1
+  fi
+  if ! write_checksums; then
+    warn "could not write CHECKSUMS.sha256"
+    failed=1
+  fi
+
+  set_latest "$HOST_DIR" "$SNAP_NAME"
+
+  for component in home docker repos system; do
+    case "${STATUS[$component]:-unknown}" in
+      FAILED:*) failed=1 ;;
+    esac
+    say "  $component: ${STATUS[$component]:-unknown}"
+  done
+
+  # Prune only after a clean run. A partial snapshot may be the only complete
+  # copy of something on this drive, so deleting older snapshots next to it
+  # would turn one failed component into data loss.
+  if (( failed == 0 )); then
+    prune_snapshots "$KEEP" "$HOST_DIR"
+  elif (( KEEP > 0 )); then
+    warn "not pruning old snapshots because this run had failures"
+  fi
+
+  say "snapshot: $SNAP_DIR"
+  say "latest:   $HOST_DIR/latest -> $SNAP_NAME"
+
+  if (( failed )); then
+    return 1
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+main() {
+  parse_args "$@"
+
+  case "$MODE" in
+    help)
+      usage
+      exit 0
+      ;;
+    list)
+      list_candidates
+      exit 0
+      ;;
+    verify)
+      if verify_snapshot "$VERIFY_DIR"; then
+        exit 0
+      else
+        exit 1
+      fi
+      ;;
+    backup)
+      ;;
+  esac
+
+  if [[ -z $DEST ]]; then
+    if [[ ! -t 0 ]]; then
+      err "no destination given (use --dest or SHIPPI_BACKUP_DEST)"
+      {
+        printf '%s\n' "candidate drives:"
+        list_candidates
+      } >&2
+      exit 2
+    fi
+    if ! choose_destination; then
+      exit 2
+    fi
+  fi
+
+  if ! validate_destination "$DEST"; then
+    exit 2
+  fi
+  if ! check_source_space; then
+    exit 2
+  fi
+
+  if run_backup; then
+    exit 0
+  else
+    exit 1
+  fi
+}
+
+main "$@"

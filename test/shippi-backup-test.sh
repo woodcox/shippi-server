@@ -1,0 +1,660 @@
+#!/usr/bin/env bash
+#
+# Tests for shippi-backup.
+#
+# Offline and self-contained: every run gets a throwaway $HOME, a fake docker
+# shim earlier in PATH, and a throwaway destination on the same filesystem as /
+# with --allow-unmounted. The real $HOME is never read or written.
+#
+# Run: ./test/shippi-backup-test.sh
+set -uo pipefail
+umask 022
+
+TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT="$TEST_DIR/bin/shippi-backup"
+PASS=0
+FAIL=0
+
+# Keep the suite's own scratch space out of the real $HOME even when TMPDIR
+# points there (some agent and CI environments do). The script under test gets
+# its own HOME below; this is only about where the fixture lives.
+TEST_TMP_BASE="${TMPDIR:-/tmp}"
+case "$TEST_TMP_BASE" in
+  "${HOME:-/nonexistent}"/*) TEST_TMP_BASE="/tmp" ;;
+esac
+
+ROOT="$(mktemp -d "$TEST_TMP_BASE/shippi-backup-test.XXXXXX")" 2>/dev/null || {
+  echo "could not create a temporary directory" >&2
+  exit 1
+}
+TEST_HOME="$ROOT/home"
+FAKE_BIN="$ROOT/fakebin"
+DEST="$ROOT/dest"
+
+cleanup() {
+  rm -rf -- "$ROOT"
+}
+trap cleanup EXIT
+
+t() {
+  local name="$1" fn="$2"
+  if "$fn"; then
+    printf '  ok    %s\n' "$name"
+    PASS=$((PASS + 1))
+  else
+    printf '  FAIL  %s\n' "$name"
+    FAIL=$((FAIL + 1))
+  fi
+}
+
+# run_backup keeps the real environment out of the run: no destination or keep
+# value leaks in from the developer's shell.
+run_backup() {
+  env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" "$@" </dev/null
+}
+
+# Fixture git commands also run with the throwaway HOME, so neither the script
+# nor the setup reads or writes the developer's real git config.
+test_git() {
+  HOME="$TEST_HOME" git "$@"
+}
+
+host_dir() {
+  local d
+  for d in "$DEST/shippi-backup"/*/; do
+    [[ -d $d ]] || continue
+    printf '%s\n' "${d%/}"
+    return 0
+  done
+  return 1
+}
+
+snapshot_dirs() {
+  local hostdir d
+  hostdir="$(host_dir)" || return 1
+  for d in "$hostdir"/*/; do
+    # Strip the trailing slash before -L: a slash would make -L dereference the
+    # symlink, and latest/ would then look like a snapshot directory.
+    d="${d%/}"
+    [[ -d $d && ! -L $d && -f "$d/.shippi-snapshot" ]] || continue
+    printf '%s\n' "$d"
+  done
+}
+
+newest_snapshot() {
+  snapshot_dirs | tail -n 1
+}
+
+make_fake_docker() {
+  mkdir -p "$FAKE_BIN/image"
+  printf 'image contents\n' >"$FAKE_BIN/image/file.txt"
+  cat >"$FAKE_BIN/docker" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+case "${1:-}" in
+  info)
+    printf 'Server Version: fake\n'
+    exit 0
+    ;;
+  image)
+    if [[ ${2:-} == ls ]]; then
+      # One named image and one dangling-only image. The dangling one must be
+      # skipped rather than saved as "<none>_<none>".
+      printf 'sha256:1111111111111111111111111111111111111111111111111111111111111111\tfakeimage:latest\n'
+      printf 'sha256:2222222222222222222222222222222222222222222222222222222222222222\t<none>:<none>\n'
+      exit 0
+    fi
+    ;;
+  save)
+    d="$(dirname "$0")"
+    # Record every save so a test can prove an unchanged image is not saved
+    # twice. The archive carries RepoTags built from the arguments, because
+    # `docker save` on a bare image ID writes "RepoTags": null and the image
+    # loads back untagged.
+    printf '%s\n' "$*" >>"$d/save.log"
+    tags=""
+    for a in "$@"; do
+      case "$a" in
+        save) continue ;;
+      esac
+      tags="${tags:+${tags},}\"${a}\""
+    done
+    tmp="$(mktemp -d "$d/tmp.XXXXXX")"
+    printf '[{"Config":"config.json","RepoTags":[%s],"Layers":[]}]' "$tags" >"$tmp/manifest.json"
+    printf 'image contents\n' >"$tmp/file.txt"
+    tar -cf - -C "$tmp" . 2>/dev/null
+    rm -rf "$tmp"
+    exit 0
+    ;;
+  inspect)
+    printf '[]\n'
+    exit 0
+    ;;
+  ps)
+    if [[ " $* " == *" -aq "* ]]; then
+      exit 0
+    fi
+    printf 'CONTAINER ID   IMAGE   COMMAND   STATUS   NAMES\n'
+    exit 0
+    ;;
+  volume)
+    if [[ " $* " == *" -q "* ]]; then
+      exit 0
+    fi
+    printf 'DRIVER    VOLUME NAME\n'
+    exit 0
+    ;;
+  system)
+    printf 'TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE\n'
+    exit 0
+    ;;
+  network)
+    printf 'NETWORK ID     NAME      DRIVER    SCOPE\n'
+    exit 0
+    ;;
+  run)
+    exit 0
+    ;;
+esac
+exit 0
+SHIM
+  chmod +x "$FAKE_BIN/docker"
+}
+
+setup_fixture() {
+  mkdir -p "$ROOT/tmp"
+  mkdir -p "$TEST_HOME"/.config \
+    "$TEST_HOME"/.hermes/cache \
+    "$TEST_HOME"/work/project \
+    "$TEST_HOME"/.cache \
+    "$TEST_HOME"/.npm/_cacache \
+    "$TEST_HOME"/proj/node_modules \
+    "$TEST_HOME"/.local/share/Trash \
+    "$TEST_HOME"/.bun/install/cache
+
+  printf 'config-data\n' >"$TEST_HOME/.config/keep.conf"
+  printf 'hermes-data\n' >"$TEST_HOME/.hermes/data.txt"
+  printf 'work-data\n' >"$TEST_HOME/work/project/file.txt"
+  printf 'junk\n' >"$TEST_HOME/.cache/junk"
+  printf 'junk\n' >"$TEST_HOME/.npm/_cacache/junk"
+  printf 'junk\n' >"$TEST_HOME/proj/node_modules/junk"
+  printf 'junk\n' >"$TEST_HOME/.hermes/cache/junk"
+  printf 'junk\n' >"$TEST_HOME/.local/share/Trash/junk"
+  printf 'junk\n' >"$TEST_HOME/.bun/install/cache/junk"
+
+  mkdir -p "$TEST_HOME/work/repo"
+  test_git -C "$TEST_HOME/work/repo" init -q
+  test_git -C "$TEST_HOME/work/repo" config user.email test@example.com
+  test_git -C "$TEST_HOME/work/repo" config user.name Test
+  printf 'one\n' >"$TEST_HOME/work/repo/README.md"
+  test_git -C "$TEST_HOME/work/repo" add README.md
+  test_git -C "$TEST_HOME/work/repo" commit -qm 'initial'
+
+  make_fake_docker
+}
+
+# ---------------------------------------------------------------------------
+
+test_help_and_unknown_flag() {
+  local out rc=0
+  out="$(run_backup --help 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || return 1
+  [[ $out == *"--dest"* ]] || return 1
+
+  out="$(run_backup --nope 2>&1)"; rc=$?
+  [[ $rc -eq 2 ]] || return 1
+  [[ $out == *"unknown option"* ]]
+}
+
+test_no_dest_without_tty_writes_nothing() {
+  local out rc
+  out="$(run_backup 2>&1)"; rc=$?
+  [[ $rc -eq 2 ]] || {
+    printf '        expected exit 2, got %s\n' "$rc"
+    return 1
+  }
+  [[ $out == *"candidate"* ]] || {
+    printf '        candidate list was not printed to stderr\n'
+    return 1
+  }
+  [[ ! -e $DEST ]] || {
+    printf '        a destination was written without one being given\n'
+    return 1
+  }
+}
+
+# ---------------------------------------------------------------------------
+
+test_same_filesystem_guard() {
+  local d="$ROOT/samefs" out rc
+  if [[ $(stat -c %d -- "$ROOT") != "$(stat -c %d -- /)" ]]; then
+    printf '        skipped: %s and / are different filesystems\n' "$ROOT"
+    return 0
+  fi
+
+  out="$(run_backup --dest "$d" --yes 2>&1)"; rc=$?
+  [[ $rc -eq 2 ]] || {
+    printf '        same-filesystem destination exited %s, expected 2\n' "$rc"
+    return 1
+  }
+  [[ ! -e $d ]] || {
+    printf '        the refused destination was created anyway\n'
+    return 1
+  }
+
+  out="$(run_backup --dest "$d" --allow-unmounted --yes --dry-run 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        --allow-unmounted --dry-run exited %s, expected 0\n' "$rc"
+    return 1
+  }
+  [[ ! -e $d ]] || {
+    printf '        --dry-run wrote the destination\n'
+    return 1
+  }
+}
+
+test_refuses_unsafe_destinations() {
+  local out rc
+
+  out="$(run_backup --dest / --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 2 ]] || {
+    printf '        destination / exited %s, expected 2\n' "$rc"
+    return 1
+  }
+
+  # $ROOT is the parent of $TEST_HOME, i.e. an ancestor of $HOME.
+  out="$(run_backup --dest "$ROOT" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 2 ]] || {
+    printf '        ancestor destination exited %s, expected 2\n' "$rc"
+    return 1
+  }
+
+  out="$(run_backup --dest "$TEST_HOME" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 2 ]] || {
+    printf '        destination == \$HOME exited %s, expected 2\n' "$rc"
+    return 1
+  }
+}
+
+# ---------------------------------------------------------------------------
+
+test_happy_path() {
+  local out rc snap bundle archive
+  out="$(run_backup --dest "$DEST" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+
+  snap="$(newest_snapshot)" || return 1
+  [[ -f "$snap/.shippi-snapshot" ]] || {
+    printf '        no .shippi-snapshot marker\n'
+    return 1
+  }
+  cmp -s "$TEST_HOME/work/project/file.txt" "$snap/home/work/project/file.txt" || {
+    printf '        home file content differs\n'
+    return 1
+  }
+
+  bundle="$snap/repos/work__repo.bundle"
+  [[ -s $bundle ]] || {
+    printf '        repo bundle missing or empty\n'
+    return 1
+  }
+  test_git -C "$TEST_HOME/work/repo" bundle verify "$bundle" >/dev/null 2>&1 || {
+    printf '        repo bundle does not verify\n'
+    return 1
+  }
+
+  archive="$(find "$snap/docker/images" -type f -name '*.tar.gz' | head -n 1)"
+  [[ -n $archive && -s $archive ]] || {
+    printf '        docker image archive missing or empty\n'
+    return 1
+  }
+  gzip -t "$archive" 2>/dev/null || {
+    printf '        docker image archive is corrupt\n'
+    return 1
+  }
+  # Restoring an untagged image is not a restore, so the archive must carry the
+  # tag it was saved under.
+  gzip -dc "$archive" 2>/dev/null | tar -xO ./manifest.json 2>/dev/null |
+    grep -q '"RepoTags":\["fakeimage:latest"\]' || {
+    printf '        image archive does not carry its repo tag\n'
+    return 1
+  }
+  grep -q 'fakeimage:latest' "$FAKE_BIN/save.log" 2>/dev/null || {
+    printf '        docker save was not called with the tag (saved by ID?)\n'
+    return 1
+  }
+  if grep -q 'sha256:' "$FAKE_BIN/save.log" 2>/dev/null; then
+    printf '        docker save was called with a bare image ID\n'
+    return 1
+  fi
+
+  ( cd "$snap" && sha256sum -c CHECKSUMS.sha256 >/dev/null 2>&1 ) || {
+    printf '        CHECKSUMS.sha256 does not verify\n'
+    return 1
+  }
+
+  local c
+  for c in home docker repos system; do
+    grep -qE "^  ${c}: " "$snap/MANIFEST.txt" || {
+      printf '        MANIFEST does not list component %s\n' "$c"
+      return 1
+    }
+  done
+  grep -q "restore:" "$snap/MANIFEST.txt" || return 1
+}
+
+test_excludes_caches_but_keeps_data() {
+  local snap
+  snap="$(newest_snapshot)" || return 1
+
+  [[ ! -e "$snap/home/.cache" ]] || {
+    printf '        .cache was copied\n'
+    return 1
+  }
+  [[ ! -e "$snap/home/.npm/_cacache" ]] || {
+    printf '        .npm/_cacache was copied\n'
+    return 1
+  }
+  [[ ! -e "$snap/home/proj/node_modules" ]] || {
+    printf '        node_modules was copied\n'
+    return 1
+  }
+  [[ ! -e "$snap/home/.hermes/cache" ]] || {
+    printf '        .hermes/cache was copied\n'
+    return 1
+  }
+
+  [[ -f "$snap/home/.config/keep.conf" ]] || {
+    printf '        .config was not copied\n'
+    return 1
+  }
+  [[ -f "$snap/home/.hermes/data.txt" ]] || {
+    printf '        .hermes was not copied\n'
+    return 1
+  }
+  [[ -d "$snap/home/work" ]] || {
+    printf '        work was not copied\n'
+    return 1
+  }
+}
+
+# ---------------------------------------------------------------------------
+
+test_second_run_hardlinks_unchanged_files() {
+  local snap1 snap2 keep1 keep2 file1 file2 out rc
+  snap1="$(newest_snapshot)" || return 1
+  keep1="$(stat -c %i "$snap1/home/.config/keep.conf")"
+  file1="$(stat -c %i "$snap1/home/work/project/file.txt")"
+
+  sleep 1
+  printf 'changed-data\n' >"$TEST_HOME/work/project/file.txt"
+
+  out="$(run_backup --dest "$DEST" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        second backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+
+  snap2="$(newest_snapshot)" || return 1
+  [[ $snap1 != "$snap2" ]] || {
+    printf '        second run reused the first snapshot\n'
+    return 1
+  }
+
+  # The image did not change, so its archive must be shared, not re-saved:
+  # a 4 GiB image set re-saved on every run is how a backup drive fills up.
+  local img1 img2 saves
+  img1="$(find "$snap1/docker/images" -name '*.tar.gz' | head -n 1)"
+  img2="$(find "$snap2/docker/images" -name '*.tar.gz' | head -n 1)"
+  [[ -n $img1 && -n $img2 ]] || {
+    printf '        image archive missing in one of the snapshots\n'
+    return 1
+  }
+  [[ $(stat -c %i "$img1") == "$(stat -c %i "$img2")" ]] || {
+    printf '        unchanged image archive was re-saved instead of hardlinked\n'
+    return 1
+  }
+  saves="$(wc -l <"$FAKE_BIN/save.log" | tr -d ' ')"
+  [[ $saves -eq 1 ]] || {
+    printf '        docker save ran %s times for one unchanged image\n' "$saves"
+    return 1
+  }
+
+  keep2="$(stat -c %i "$snap2/home/.config/keep.conf")"
+  [[ $keep1 == "$keep2" ]] || {
+    printf '        unchanged file was not hardlinked (inode changed)\n'
+    return 1
+  }
+  [[ $(stat -c %h "$snap2/home/.config/keep.conf") -eq 2 ]] || {
+    printf '        unchanged file link count is not 2\n'
+    return 1
+  }
+
+  file2="$(stat -c %i "$snap2/home/work/project/file.txt")"
+  [[ $file1 != "$file2" ]] || {
+    printf '        modified file kept the old inode\n'
+    return 1
+  }
+  [[ $(cat "$snap2/home/work/project/file.txt") == "changed-data" ]] || {
+    printf '        modified file did not get the new content\n'
+    return 1
+  }
+
+  [[ $(readlink "$(host_dir)/latest") == "${snap2##*/}" ]] || {
+    printf '        latest does not point at the newest snapshot\n'
+    return 1
+  }
+}
+
+test_prune_keeps_foreign_directories() {
+  local hostdir older out rc count
+  hostdir="$(host_dir)" || return 1
+  older="$(snapshot_dirs | head -n 1)"
+  mkdir -p "$hostdir/foreign-dir"
+  printf 'keep me\n' >"$hostdir/foreign-dir/keep.txt"
+
+  sleep 1
+  out="$(run_backup --dest "$DEST" --allow-unmounted --yes --prune 1 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        --prune run exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+
+  [[ ! -e $older ]] || {
+    printf '        the older snapshot was not pruned\n'
+    return 1
+  }
+  [[ -f "$hostdir/foreign-dir/keep.txt" ]] || {
+    printf '        a foreign directory without .shippi-snapshot was deleted\n'
+    return 1
+  }
+
+  count="$(snapshot_dirs | wc -l | tr -d ' ')"
+  [[ $count -eq 1 ]] || {
+    printf '        expected 1 snapshot after --prune 1, found %s\n' "$count"
+    return 1
+  }
+}
+
+# ---------------------------------------------------------------------------
+
+test_verify_passes_then_fails_on_corruption() {
+  local snap out rc
+  snap="$(newest_snapshot)" || return 1
+
+  out="$(run_backup --verify "$snap" 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        --verify on a good snapshot exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *"verify: "*" ok, 0 failed"* ]] || {
+    printf '        --verify did not print a summary: %s\n' "$out"
+    return 1
+  }
+
+  printf 'corrupted\n' >>"$snap/system/host.txt"
+  out="$(run_backup --verify "$snap" 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        --verify on a corrupted snapshot exited %s, expected 1\n' "$rc"
+    return 1
+  }
+  [[ $out == *FAILED* ]] || {
+    printf '        --verify did not name the failed artefact\n'
+    return 1
+  }
+}
+
+test_dry_run_writes_nothing() {
+  local d="$ROOT/dryrun-dest" out rc
+  out="$(run_backup --dest "$d" --allow-unmounted --yes --dry-run 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        --dry-run exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ ! -e $d ]] || {
+    printf '        --dry-run created %s\n' "$d"
+    return 1
+  }
+  [[ $out == *"Dry run: nothing written."* ]] || {
+    printf '        --dry-run did not print its plan\n'
+    return 1
+  }
+}
+
+test_fast_still_produces_a_valid_snapshot() {
+  local out rc snap
+  sleep 1
+  out="$(run_backup --dest "$DEST" --allow-unmounted --yes --fast 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        --fast run exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+
+  snap="$(newest_snapshot)" || return 1
+  [[ -f "$snap/.shippi-snapshot" ]] || return 1
+  grep -q '^  home: ok$' "$snap/MANIFEST.txt" || {
+    printf '        --fast did not report home as ok\n'
+    return 1
+  }
+  ( cd "$snap" && sha256sum -c CHECKSUMS.sha256 >/dev/null 2>&1 ) || {
+    printf '        --fast snapshot checksums do not verify\n'
+    return 1
+  }
+}
+
+test_component_failure_keeps_home_and_exits_1() {
+  local failbin="$ROOT/failbin" d="$ROOT/faildest" out rc snap
+  mkdir -p "$failbin"
+  cat >"$failbin/docker" <<'SHIM'
+#!/usr/bin/env bash
+if [[ ${1:-} == info ]]; then
+  exit 1
+fi
+exit 0
+SHIM
+  chmod +x "$failbin/docker"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$failbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        a failed component exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+
+  snap="$(find "$d/shippi-backup" -name .shippi-snapshot -printf '%h\n' 2>/dev/null | head -n 1)"
+  [[ -n $snap && -f "$snap/.shippi-snapshot" ]] || {
+    printf '        the snapshot was not kept after a component failure\n'
+    return 1
+  }
+  cmp -s "$TEST_HOME/work/project/file.txt" "$snap/home/work/project/file.txt" || {
+    printf '        the home snapshot was lost when docker failed\n'
+    return 1
+  }
+  grep -q '^  docker: FAILED: ' "$snap/MANIFEST.txt" || {
+    printf '        MANIFEST does not name the docker failure\n'
+    return 1
+  }
+  grep -q '^  home: ok$' "$snap/MANIFEST.txt" || {
+    printf '        MANIFEST does not report home as ok\n'
+    return 1
+  }
+}
+
+# ---------------------------------------------------------------------------
+
+test_failed_run_does_not_prune() {
+  local d="$ROOT/prunedest" failbin="$ROOT/prunefail" out rc before after i
+  mkdir -p "$failbin"
+  printf '#!/usr/bin/env bash\n[[ ${1:-} == info ]] && exit 1\nexit 0\n' >"$failbin/docker"
+  chmod +x "$failbin/docker"
+
+  # Two clean snapshots, then a failing run that asks for --prune 1. The older
+  # snapshot must survive: a partial snapshot is not a replacement for a good
+  # one, so pruning next to a failure is how a backup becomes data loss.
+  for i in 1 2; do
+    out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)" || {
+      printf '        clean run %s exited non-zero:\n%s\n' "$i" "$out"
+      return 1
+    }
+    sleep 1
+  done
+  before="$(find "$d" -name .shippi-snapshot -printf '%h\n' | wc -l | tr -d ' ')"
+  [[ $before -eq 2 ]] || {
+    printf '        expected 2 snapshots before the failing run, found %s\n' "$before"
+    return 1
+  }
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$failbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes --prune 1 </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        the failing run exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+
+  after="$(find "$d" -name .shippi-snapshot -printf '%h\n' | wc -l | tr -d ' ')"
+  [[ $after -eq 3 ]] || {
+    printf '        the failing run pruned old snapshots (%s -> %s)\n' "$before" "$after"
+    return 1
+  }
+  [[ $out == *"not pruning"* ]] || {
+    printf '        the failing run did not say it skipped pruning\n'
+    return 1
+  }
+}
+
+# ---------------------------------------------------------------------------
+
+setup_fixture
+
+printf '\nargument handling\n'
+t '--help exits 0 and mentions --dest'            test_help_and_unknown_flag
+t 'no --dest without a tty exits 2, writes nothing' test_no_dest_without_tty_writes_nothing
+
+printf '\ndestination safety\n'
+t 'same-filesystem destination needs --allow-unmounted' test_same_filesystem_guard
+t 'refuses /, $HOME and its ancestors'               test_refuses_unsafe_destinations
+
+printf '\nbackup contents\n'
+t 'happy path produces a complete snapshot'         test_happy_path
+t 'caches excluded, data included'                  test_excludes_caches_but_keeps_data
+
+printf '\nre-running and hardlinks\n'
+t 'second run hardlinks unchanged files'            test_second_run_hardlinks_unchanged_files
+t '--prune 1 keeps foreign directories'             test_prune_keeps_foreign_directories
+
+printf '\nverify and dry run\n'
+t '--verify passes then fails on corruption'        test_verify_passes_then_fails_on_corruption
+t '--dry-run writes nothing'                        test_dry_run_writes_nothing
+t '--fast still produces a valid snapshot'          test_fast_still_produces_a_valid_snapshot
+t 'a component failure exits 1 and keeps home'     test_component_failure_keeps_home_and_exits_1
+t 'a failed run does not prune older snapshots'    test_failed_run_does_not_prune
+
+printf '\n%s passed, %s failed\n\n' "$PASS" "$FAIL"
+[[ $FAIL -eq 0 ]] || exit 1

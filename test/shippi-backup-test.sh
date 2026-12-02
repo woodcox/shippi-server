@@ -869,6 +869,134 @@ SHIM
   }
 }
 
+test_tag_moved_between_listing_and_save_is_rejected() {
+  local badbin="$ROOT/movedbin" d="$ROOT/moveddest" out rc s
+  mkdir -p "$badbin"
+  cat >"$badbin/docker" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+A=3333333333333333333333333333333333333333333333333333333333333333
+B=4444444444444444444444444444444444444444444444444444444444444444
+case "${1:-}" in
+  info) printf 'Server Version: fake\n'; exit 0 ;;
+  image)
+    if [[ ${2:-} == ls ]]; then
+      printf 'sha256:%s\tfakeimage:latest\n' "$A"
+      printf 'sha256:%s\tfakeimage:v2\n' "$A"
+      exit 0
+    fi
+    ;;
+  save)
+    # fakeimage:v2 moved to image B between the listing and the save. The
+    # archive still contains the recorded image (via fakeimage:latest), so a
+    # presence-only check would pass, but v2 now maps onto a different image.
+    tmp="$(mktemp -d)"
+    printf '{"architecture":"amd64"}\n' >"$tmp/$A.json"
+    printf '{"architecture":"arm64"}\n' >"$tmp/$B.json"
+    printf '[{"Config":"%s.json","RepoTags":["fakeimage:latest"],"Layers":[]},{"Config":"%s.json","RepoTags":["fakeimage:v2"],"Layers":[]}]' "$A" "$B" >"$tmp/manifest.json"
+    tar -cf - -C "$tmp" "./$A.json" "./$B.json" ./manifest.json 2>/dev/null
+    rm -rf "$tmp"
+    exit 0
+    ;;
+esac
+exit 0
+SHIM
+  chmod +x "$badbin/docker"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$badbin:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        a moved tag exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  grep -q '^  docker: FAILED: ' "$s/MANIFEST.txt" || {
+    printf '        MANIFEST does not report the docker failure\n'
+    return 1
+  }
+  [[ -z "$(find "$s/docker/images" -name '*.tar.gz' -print -quit 2>/dev/null)" ]] || {
+    printf '        an archive with a moved tag was kept\n'
+    return 1
+  }
+  [[ -z "$(find "$d" -name '*.partial' -print -quit 2>/dev/null)" ]] || {
+    printf '        a .partial file was left behind\n'
+    return 1
+  }
+}
+
+test_failed_archive_rename_marks_component_failed() {
+  local mvbin="$ROOT/mvfail" d="$ROOT/mvfaildest" out rc s
+  mkdir -p "$mvbin"
+  cat >"$mvbin/mv" <<'SHIM'
+#!/usr/bin/env bash
+# Only the archive rename carries a .partial source; the manifest and checksum
+# writes must keep working, so everything else falls through to the real mv.
+for a in "$@"; do
+  case "$a" in
+    *.partial) exit 1 ;;
+  esac
+done
+exec /bin/mv "$@"
+SHIM
+  chmod +x "$mvbin/mv"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$mvbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        a failed rename exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  grep -q '^  docker: FAILED: ' "$s/MANIFEST.txt" || {
+    printf '        MANIFEST does not report the docker failure\n'
+    return 1
+  }
+  [[ -z "$(find "$d" -name '*.partial' -print -quit 2>/dev/null)" ]] || {
+    printf '        a .partial file was left behind\n'
+    return 1
+  }
+  [[ -z "$(find "$s/docker/images" -name '*.tar.gz' -print -quit 2>/dev/null)" ]] || {
+    printf '        an unrenamed archive was reported as ok\n'
+    return 1
+  }
+}
+
+test_verify_includes_hidden_directory_bundles() {
+  # Its own throwaway HOME so a hidden repo does not disturb the shared fixture.
+  local hh="$ROOT/hiddenhome" d="$ROOT/hiddendest" out rc s
+  mkdir -p "$hh/work/.private/repo"
+  printf 'secret\n' >"$hh/work/.private/repo/README.md"
+  HOME="$hh" git -C "$hh/work/.private/repo" init -q
+  HOME="$hh" git -C "$hh/work/.private/repo" config user.email test@example.com
+  HOME="$hh" git -C "$hh/work/.private/repo" config user.name Test
+  HOME="$hh" git -C "$hh/work/.private/repo" add README.md
+  HOME="$hh" git -C "$hh/work/.private/repo" commit -qm 'initial'
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  [[ -s "$s/repos/work/.private/repo.bundle" ]] || {
+    printf '        hidden repo bundle missing\n'
+    return 1
+  }
+  out="$(run_backup --verify "$s" 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        --verify exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *".private/repo.bundle: bundle OK"* ]] || {
+    printf '        --verify did not verify the hidden-directory bundle:\n%s\n' "$out"
+    return 1
+  }
+}
+
 test_system_probe_failure_is_reported() {
   local sbin="$ROOT/sysfail" d="$ROOT/sysfaildest" out rc s
   mkdir -p "$sbin"
@@ -1025,6 +1153,9 @@ t 'a glob-character destination is excluded'       test_dest_with_glob_chars_is_
 t 'a changed tag set re-saves the archive'         test_tag_set_change_forces_resave
 t 'an interrupted snapshot is not reused'          test_interrupted_snapshot_is_not_reused
 t 'an archive without the recorded id is rejected' test_archive_without_recorded_id_is_rejected
+t 'a tag moved between listing and save is rejected' test_tag_moved_between_listing_and_save_is_rejected
+t 'a failed archive rename fails the component'      test_failed_archive_rename_marks_component_failed
+t '--verify covers hidden-directory bundles'          test_verify_includes_hidden_directory_bundles
 t 'a failed system probe is reported'              test_system_probe_failure_is_reported
 t '--verify accepts a relative path'               test_verify_accepts_a_relative_path
 t 'sourcing the script is safe'                    test_sourcing_helpers_is_safe

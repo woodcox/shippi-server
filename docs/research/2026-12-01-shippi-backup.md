@@ -302,7 +302,7 @@ with `rsync`, `gzip`, `docker` and `git`.
 
    ```bash
    cd "$HOME/work"
-   git clone /media/user/USB/shippi-backup/box/<ts>/repos/work__myrepo.bundle myrepo
+   git clone /media/user/USB/shippi-backup/box/<ts>/repos/work/myrepo.bundle myrepo
    cd myrepo
    git remote set-url origin <the real remote>
    ```

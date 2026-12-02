@@ -565,6 +565,40 @@ home_component() {
   return 0
 }
 
+# docker save's manifest.json is a single-line JSON array of objects. Each
+# object holds only string and string-array fields, and tags, repositories and
+# digests never contain the JSON delimiters, so the array can be split on '}'
+# without splitting a value. Return 0 only when every tag in "$@" sits in the
+# RepoTags of the one entry whose Config embeds the recorded image digest: a
+# tag that moved to another image between the listing and the save lands in a
+# different entry and is rejected here, rather than silently mapping a restored
+# tag onto the wrong image.
+_archive_maps_tags() {
+  local archive="$1" digest="${2#sha256:}"; shift 2
+  local manifest entry found=0 tag needle
+  local -a entries=()
+
+  manifest="$(gzip -dc -- "$archive" 2>/dev/null | tar -xOf - manifest.json 2>/dev/null)"
+  [[ -n $manifest ]] || manifest="$(gzip -dc -- "$archive" 2>/dev/null | tar -xOf - ./manifest.json 2>/dev/null)"
+  [[ -n $manifest ]] || return 1
+
+  local IFS='}'
+  read -ra entries <<<"$manifest"
+
+  for entry in "${entries[@]}"; do
+    [[ $entry == *'"Config"'* ]] || continue
+    if [[ $entry == *"$digest"* ]]; then
+      found=1
+      for tag in "$@"; do
+        needle="\"$tag\""
+        [[ $entry == *"$needle"* ]] || return 1
+      done
+    fi
+  done
+  (( found )) || return 1
+  return 0
+}
+
 docker_component() {
   if ! command -v docker >/dev/null 2>&1; then
     status_skip docker "no docker binary"
@@ -674,19 +708,30 @@ docker_component() {
     rm -f -- "$partial"
     if docker save "${tags[@]}" 2>/dev/null | gzip -1 >"$partial"; then
       # A tag can move between listing and save, so confirm the archive really
-      # holds this image by requiring its full 64-hex ID in the listing. One
-      # pass proves both that the gzip is intact (tar fails on a truncated
-      # stream) and which image it contains; it works for OCI
-      # (blobs/sha256/<id>) and legacy (<id>.json) layouts alike.
+      # holds this image and maps every saved tag onto it. The listing pass
+      # reads the whole table of contents, so a truncated gzip stream fails
+      # here; it works for OCI (blobs/sha256/<id>) and legacy (<id>.json)
+      # layouts alike. The tag->image mapping is checked against the archive's
+      # own manifest.json, not the listing: a tag that moved to another image
+      # still leaves the recorded ID present (via an unchanged tag) and would
+      # pass a presence-only grep.
       #
       # The listing goes to a file, not down a pipe into `grep -q`: grep exits
       # at the first match, the writers take SIGPIPE, and `set -o pipefail`
       # would then report a perfectly good archive as bad.
       if ( set +o pipefail; gzip -dc -- "$partial" 2>/dev/null | tar -t ) >"$listing_file" 2>/dev/null &&
-        grep -qF -- "${id#sha256:}" "$listing_file"; then
-        mv -- "$partial" "$out"
+        _archive_maps_tags "$partial" "$id" "${tags[@]}"; then
+        # A rename can still fail (read-only filesystem, full disk) after the
+        # check passes. Treat it like a failed check: discard the archive and
+        # mark the component, rather than reporting ok and pruning next to a
+        # snapshot that is missing this image.
+        if ! mv -- "$partial" "$out"; then
+          warn "image ${tags[0]}: could not move the checked archive into place; discarding it"
+          rm -f -- "$partial"
+          failed=1
+        fi
       else
-        warn "image ${tags[0]}: saved archive is truncated or does not contain ${id#sha256:}; discarding it"
+        warn "image ${tags[0]}: saved archive is truncated or does not map its tags onto ${id#sha256:}; discarding it"
         rm -f -- "$partial"
         failed=1
       fi
@@ -1082,9 +1127,10 @@ verify_snapshot() {
     bad=1
   fi
 
-  shopt -s nullglob globstar
-  bundles=("$dir"/repos/**/*.bundle)
-  shopt -u nullglob globstar
+  # `**` skips dot-directories: a repo under work/.private is invisible to the
+  # glob even with globstar, so its bundle would never be verified. find does
+  # not special-case leading dots, so enumerate the bundles with it instead.
+  mapfile -d '' -t bundles < <(find "$dir/repos" -type f -name '*.bundle' -print0 2>/dev/null)
 
   if (( ${#bundles[@]} )); then
     tmp="$(mktemp -d "${TMPDIR:-/tmp}/shippi-verify.XXXXXX")" || {

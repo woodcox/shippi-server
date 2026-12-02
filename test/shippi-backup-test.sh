@@ -93,6 +93,14 @@ make_fake_docker() {
   cat >"$FAKE_BIN/docker" <<'SHIM'
 #!/usr/bin/env bash
 set -u
+# One image, whose tags come from <shim dir>/tags (one tag per line) so a test
+# can simulate a tag being added between runs. Defaults to a single tag.
+IMAGE_ID=1111111111111111111111111111111111111111111111111111111111111111
+here="$(dirname "$0")"
+TAGS=(fakeimage:latest)
+if [[ -f $here/tags ]]; then
+  mapfile -t TAGS <"$here/tags"
+fi
 case "${1:-}" in
   info)
     printf 'Server Version: fake\n'
@@ -100,20 +108,24 @@ case "${1:-}" in
     ;;
   image)
     if [[ ${2:-} == ls ]]; then
-      # One named image and one dangling-only image. The dangling one must be
-      # skipped rather than saved as "<none>_<none>".
-      printf 'sha256:1111111111111111111111111111111111111111111111111111111111111111\tfakeimage:latest\n'
+      # Every tag of the image plus one dangling-only image. The dangling one
+      # must be skipped rather than saved as "<none>_<none>".
+      for t in "${TAGS[@]}"; do
+        printf 'sha256:%s\t%s\n' "$IMAGE_ID" "$t"
+      done
       printf 'sha256:2222222222222222222222222222222222222222222222222222222222222222\t<none>:<none>\n'
       exit 0
     fi
     ;;
   save)
-    d="$(dirname "$0")"
     # Record every save so a test can prove an unchanged image is not saved
-    # twice. The archive carries RepoTags built from the arguments, because
-    # `docker save` on a bare image ID writes "RepoTags": null and the image
-    # loads back untagged.
-    printf '%s\n' "$*" >>"$d/save.log"
+    # twice. The archive mirrors a legacy `docker save`: a config JSON named
+    # after the image ID plus a manifest that points at it, so the script's
+    # "does this archive really hold this image" check has something real to
+    # find. The config file is written first on purpose - if the check greps a
+    # pipe and exits at the first match, the writers take SIGPIPE and pipefail
+    # reports a perfectly good archive as bad.
+    printf '%s\n' "$*" >>"$here/save.log"
     tags=""
     for a in "$@"; do
       case "$a" in
@@ -121,10 +133,12 @@ case "${1:-}" in
       esac
       tags="${tags:+${tags},}\"${a}\""
     done
-    tmp="$(mktemp -d "$d/tmp.XXXXXX")"
-    printf '[{"Config":"config.json","RepoTags":[%s],"Layers":[]}]' "$tags" >"$tmp/manifest.json"
-    printf 'image contents\n' >"$tmp/file.txt"
-    tar -cf - -C "$tmp" . 2>/dev/null
+    tmp="$(mktemp -d "$here/tmp.XXXXXX")"
+    printf '{"architecture":"amd64","os":"linux"}\n' >"$tmp/$IMAGE_ID.json"
+    printf '[{"Config":"%s.json","RepoTags":[%s],"Layers":[]}]' "$IMAGE_ID" "$tags" >"$tmp/manifest.json"
+    # A little incompressible filler so the archive is not 200 bytes of text.
+    head -c 65536 /dev/urandom >"$tmp/body.bin" 2>/dev/null || printf 'image contents\n' >"$tmp/body.bin"
+    tar -cf - -C "$tmp" "./$IMAGE_ID.json" ./manifest.json ./body.bin 2>/dev/null
     rm -rf "$tmp"
     exit 0
     ;;
@@ -191,6 +205,19 @@ setup_fixture() {
   printf 'one\n' >"$TEST_HOME/work/repo/README.md"
   test_git -C "$TEST_HOME/work/repo" add README.md
   test_git -C "$TEST_HOME/work/repo" commit -qm 'initial'
+
+  # Two repositories whose paths flatten onto the same bundle name if "/" is
+  # simply rewritten to "__": work/a/b and work/a__b. Both must survive.
+  local r
+  for r in "$TEST_HOME/work/a/b" "$TEST_HOME/work/a__b"; do
+    mkdir -p "$r"
+    test_git -C "$r" init -q
+    test_git -C "$r" config user.email test@example.com
+    test_git -C "$r" config user.name Test
+    printf 'data\n' >"$r/file.txt"
+    test_git -C "$r" add file.txt
+    test_git -C "$r" commit -qm 'initial'
+  done
 
   make_fake_docker
 }
@@ -298,7 +325,7 @@ test_happy_path() {
     return 1
   }
 
-  bundle="$snap/repos/work__repo.bundle"
+  bundle="$snap/repos/work/repo.bundle"
   [[ -s $bundle ]] || {
     printf '        repo bundle missing or empty\n'
     return 1
@@ -630,6 +657,342 @@ test_failed_run_does_not_prune() {
 }
 
 # ---------------------------------------------------------------------------
+# Regressions for the CodeRabbit review and the two-axis review
+# ---------------------------------------------------------------------------
+
+snapshot_of() {
+  find "$1/shippi-backup" -name .shippi-snapshot -printf '%h\n' 2>/dev/null | sort | tail -n 1
+}
+
+test_bundle_paths_preserve_structure() {
+  local d="$ROOT/structure-dest" out rc s
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  # Preserving "/" must not let work/a/b and work/a__b collide on one bundle.
+  [[ -s "$s/repos/work/a/b.bundle" ]] || {
+    printf '        nested repo bundle missing (%s)\n' "$s/repos/work/a/b.bundle"
+    return 1
+  }
+  [[ -s "$s/repos/work/a__b.bundle" ]] || {
+    printf '        underscore repo bundle missing\n'
+    return 1
+  }
+  # Identical repositories can produce byte-identical bundles, so the inode (not
+  # the content) is what proves they were not flattened onto one file.
+  [[ $(stat -c %i "$s/repos/work/a/b.bundle") != "$(stat -c %i "$s/repos/work/a__b.bundle")" ]] || {
+    printf '        two repositories share one inode\n'
+    return 1
+  }
+  test_git -C "$TEST_HOME/work/a/b" bundle verify "$s/repos/work/a/b.bundle" >/dev/null 2>&1 || {
+    printf '        nested bundle does not verify\n'
+    return 1
+  }
+  grep -q '^path: work/a/b$' "$s/repos/repos.txt" || {
+    printf '        repos.txt does not record the nested path\n'
+    return 1
+  }
+  # --verify must find bundles in subdirectories too.
+  out="$(run_backup --verify "$s" 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        --verify on structure-preserving bundles exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+}
+
+test_dest_with_glob_chars_is_excluded() {
+  # Its own throwaway HOME: a destination inside $HOME is the case under test,
+  # and nesting that backup inside the shared fixture would balloon every
+  # later snapshot.
+  local gh="$ROOT/globhome" out rc s
+  mkdir -p "$gh/work"
+  printf 'data\n' >"$gh/work/file.txt"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$gh" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$gh/backup[1]" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        backup into a bracketed path exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$gh/backup[1]")"
+  # The escape is what stops rsync from treating [1] as a character class and
+  # copying the destination into its own source tree.
+  [[ ! -e "$s/home/backup[1]" && ! -e "$s/home/backup1" ]] || {
+    printf '        the destination was copied into the snapshot\n'
+    return 1
+  }
+  [[ ! -e "$gh/backup1" ]] || {
+    printf '        the exclusion created or matched backup1\n'
+    return 1
+  }
+  [[ -f "$s/home/work/file.txt" ]] || {
+    printf '        home data was lost\n'
+    return 1
+  }
+}
+
+test_tag_set_change_forces_resave() {
+  local d="$ROOT/tagdest" out rc s1 s2 before after
+  printf 'fakeimage:latest\n' >"$FAKE_BIN/tags"
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        first run exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s1="$(snapshot_of "$d")"
+  before="$(wc -l <"$FAKE_BIN/save.log" | tr -d ' ')"
+
+  # The image gains a second tag while tags[0] and the ID stay the same: the
+  # old archive no longer describes this image, so it must be saved again.
+  printf 'fakeimage:latest\nfakeimage:release\n' >"$FAKE_BIN/tags"
+  sleep 1
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        second run exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s2="$(snapshot_of "$d")"
+  after="$(wc -l <"$FAKE_BIN/save.log" | tr -d ' ')"
+  [[ $after -gt $before ]] || {
+    printf '        a changed tag set reused the old archive (saves %s -> %s)\n' "$before" "$after"
+    return 1
+  }
+  local a1 a2
+  a1="$(find "$s1/docker/images" -name '*.tar.gz' | head -n 1)"
+  a2="$(find "$s2/docker/images" -name '*.tar.gz' | head -n 1)"
+  [[ ${a1##*/} != "${a2##*/}" ]] || {
+    printf '        archive name did not change with the tag set\n'
+    return 1
+  }
+  gzip -dc "$a2" 2>/dev/null | tar -xO ./manifest.json 2>/dev/null |
+    grep -q 'fakeimage:release' || {
+    printf '        the new archive does not carry the new tag\n'
+    return 1
+  }
+  printf 'fakeimage:latest\n' >"$FAKE_BIN/tags"
+}
+
+test_interrupted_snapshot_is_not_reused() {
+  local d="$ROOT/truncdest" out rc s1 s2 before after arch
+  # Pin the tag set: the tag test above leaves a second tag behind when it
+  # fails, and a changing name would hide a reuse bug.
+  printf 'fakeimage:latest\n' >"$FAKE_BIN/tags"
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        first run exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s1="$(snapshot_of "$d")"
+
+  # A run killed mid-copy leaves a truncated archive and no completion marker.
+  arch="$(find "$s1/docker/images" -name '*.tar.gz' | head -n 1)"
+  printf 'not a gzip stream\n' >"$arch"
+  rm -f -- "$s1/.shippi-complete"
+
+  before="$(wc -l <"$FAKE_BIN/save.log" | tr -d ' ')"
+  sleep 1
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        second run exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  after="$(wc -l <"$FAKE_BIN/save.log" | tr -d ' ')"
+  [[ $after -gt $before ]] || {
+    printf '        the truncated archive was hardlinked instead of re-saved\n'
+    return 1
+  }
+  s2="$(snapshot_of "$d")"
+  arch="$(find "$s2/docker/images" -name '*.tar.gz' | head -n 1)"
+  gzip -t "$arch" 2>/dev/null || {
+    printf '        the new archive is not a valid gzip stream\n'
+    return 1
+  }
+  [[ -z "$(find "$d" -name '*.partial' -print -quit 2>/dev/null)" ]] || {
+    printf '        a .partial file was left behind\n'
+    return 1
+  }
+}
+
+test_archive_without_recorded_id_is_rejected() {
+  printf 'fakeimage:latest\n' >"$FAKE_BIN/tags"
+  local badbin="$ROOT/idlessbin" d="$ROOT/idlessdest" out rc s
+  mkdir -p "$badbin"
+  cat >"$badbin/docker" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+case "${1:-}" in
+  info) printf 'Server Version: fake\n'; exit 0 ;;
+  image)
+    if [[ ${2:-} == ls ]]; then
+      printf 'sha256:3333333333333333333333333333333333333333333333333333333333333333\tfakeimage:latest\n'
+      exit 0
+    fi
+    ;;
+  save)
+    # A tag that moved between the listing and the save: the archive holds a
+    # different image than the one whose ID the filename records.
+    tmp="$(mktemp -d)"
+    printf '{"architecture":"amd64"}\n' >"$tmp/444444444444.json"
+    printf '[{"Config":"444444444444.json","RepoTags":["fakeimage:latest"],"Layers":[]}]' >"$tmp/manifest.json"
+    tar -cf - -C "$tmp" ./444444444444.json ./manifest.json 2>/dev/null
+    rm -rf "$tmp"
+    exit 0
+    ;;
+esac
+exit 0
+SHIM
+  chmod +x "$badbin/docker"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$badbin:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        a mislabelled archive exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  grep -q '^  docker: FAILED: ' "$s/MANIFEST.txt" || {
+    printf '        MANIFEST does not report the docker failure\n'
+    return 1
+  }
+  [[ -z "$(find "$s/docker/images" -name '*.tar.gz' -print -quit 2>/dev/null)" ]] || {
+    printf '        a mislabelled archive was kept\n'
+    return 1
+  }
+  [[ -z "$(find "$d" -name '*.partial' -print -quit 2>/dev/null)" ]] || {
+    printf '        a .partial file was left behind\n'
+    return 1
+  }
+}
+
+test_system_probe_failure_is_reported() {
+  local sbin="$ROOT/sysfail" d="$ROOT/sysfaildest" out rc s
+  mkdir -p "$sbin"
+  cat >"$sbin/df" <<'SHIM'
+#!/usr/bin/env bash
+# Only `df -h` (the system component's probe) fails; the free-space check
+# calls `df -B1 --output=avail` and must keep working.
+for a in "$@"; do
+  [[ $a == -h ]] && exit 1
+done
+exec /bin/df "$@"
+SHIM
+  chmod +x "$sbin/df"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$sbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        a failed system probe exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  grep -q '^  system: FAILED: probes failed: df$' "$s/MANIFEST.txt" || {
+    printf '        MANIFEST does not report the system probe failure\n'
+    return 1
+  }
+  [[ ! -f "$s/.shippi-complete" ]] || {
+    printf '        a failed run wrote the completion marker\n'
+    return 1
+  }
+}
+
+test_verify_accepts_a_relative_path() {
+  local s out rc
+  s="$(newest_snapshot)" || return 1
+  out="$( cd "$(dirname "$s")" &&
+    env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP HOME="$TEST_HOME" \
+      TMPDIR="$ROOT/tmp" bash "$SCRIPT" --verify "./$(basename "$s")" 2>&1 )"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        --verify ./<snapshot> exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *"bundle OK"* ]] || {
+    printf '        relative --verify did not confirm the bundles\n'
+    return 1
+  }
+}
+
+test_sourcing_helpers_is_safe() {
+  # bin/AGENTS.md: test files source the script under test. Sourcing must not
+  # start a backup, hijack the EXIT trap, or exit.
+  (
+    trap - EXIT
+    set +eu
+    set +o pipefail
+    # shellcheck disable=SC1090
+    source "$SCRIPT" || exit 1
+    set +eu
+    set +o pipefail
+    [[ "$(human_bytes 1536)" == "1.5 KiB" ]] || exit 1
+    [[ "$(human_bytes 512)" == "512 B" ]] || exit 1
+    [[ "$(nearest_existing /usr/bin/env)" == "/usr/bin/env" ]] || exit 1
+    [[ "$(nearest_existing /nonexistent-$$/aa/bb)" == "/" ]] || exit 1
+    declare -F main >/dev/null || exit 1
+    # Sourcing must not install the backup run's EXIT trap in the caller.
+    [[ -z "$(trap -p EXIT)" ]] || exit 1
+    exit 0
+  )
+}
+
+test_archive_check_survives_a_long_listing() {
+  # The archive's config entry comes first, so a check that pipes the listing
+  # into `grep -q` closes the pipe while tar is still writing. With enough
+  # entries to overflow the pipe buffer, `pipefail` then reports 141 and a
+  # perfectly good archive would be thrown away.
+  local pbin="$ROOT/pipebin" d="$ROOT/pipedest" out rc s
+  mkdir -p "$pbin"
+  cat >"$pbin/docker" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+ID=5555555555555555555555555555555555555555555555555555555555555555
+case "${1:-}" in
+  info) printf 'Server Version: fake\n'; exit 0 ;;
+  image)
+    if [[ ${2:-} == ls ]]; then
+      printf 'sha256:%s\tfakeimage:latest\n' "$ID"
+      exit 0
+    fi
+    ;;
+  save)
+    tmp="$(mktemp -d)"
+    printf '{"architecture":"amd64"}\n' >"$tmp/$ID.json"
+    printf '[{"Config":"%s.json","RepoTags":["fakeimage:latest"],"Layers":[]}]' "$ID" >"$tmp/manifest.json"
+    mkdir -p "$tmp/filler"
+    for (( i = 1; i <= 1500; i++ )); do
+      : >"$tmp/filler/entry-$i-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    done
+    tar -cf - -C "$tmp" "./$ID.json" ./manifest.json ./filler 2>/dev/null
+    rm -rf "$tmp"
+    exit 0
+    ;;
+esac
+exit 0
+SHIM
+  chmod +x "$pbin/docker"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$pbin:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  grep -q '^  docker: ok$' "$(snapshot_of "$d")/MANIFEST.txt" || {
+    printf '        a valid archive was rejected\n'
+    return 1
+  }
+  [[ -n "$(find "$(snapshot_of "$d")/docker/images" -name '*.tar.gz' -print -quit)" ]] || {
+    printf '        no archive was kept\n'
+    return 1
+  }
+}
+
+# ---------------------------------------------------------------------------
 
 setup_fixture
 
@@ -655,6 +1018,17 @@ t '--dry-run writes nothing'                        test_dry_run_writes_nothing
 t '--fast still produces a valid snapshot'          test_fast_still_produces_a_valid_snapshot
 t 'a component failure exits 1 and keeps home'     test_component_failure_keeps_home_and_exits_1
 t 'a failed run does not prune older snapshots'    test_failed_run_does_not_prune
+
+printf '\nreview regressions\n'
+t 'bundle paths keep the repo structure'           test_bundle_paths_preserve_structure
+t 'a glob-character destination is excluded'       test_dest_with_glob_chars_is_excluded
+t 'a changed tag set re-saves the archive'         test_tag_set_change_forces_resave
+t 'an interrupted snapshot is not reused'          test_interrupted_snapshot_is_not_reused
+t 'an archive without the recorded id is rejected' test_archive_without_recorded_id_is_rejected
+t 'a failed system probe is reported'              test_system_probe_failure_is_reported
+t '--verify accepts a relative path'               test_verify_accepts_a_relative_path
+t 'sourcing the script is safe'                    test_sourcing_helpers_is_safe
+t 'the archive check survives a long listing'      test_archive_check_survives_a_long_listing
 
 printf '\n%s passed, %s failed\n\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]] || exit 1

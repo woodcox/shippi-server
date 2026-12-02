@@ -18,10 +18,11 @@ Nothing here needs root, a daemon, or a network connection.
 <dest>/shippi-backup/<host>/latest -> <ts>   # relative symlink
 <dest>/shippi-backup/<host>/<ts>/
     .shippi-snapshot                         # marker; --prune only deletes these
+    .shippi-complete                         # written last; only these are reused
     MANIFEST.txt
     CHECKSUMS.sha256
     home/                                    # rsync mirror of $HOME
-    docker/images/<ref>-<shortid>.tar.gz
+    docker/images/<ref>-<shortid>-<taghash>.tar.gz
     docker/containers.json                   # docker inspect of every container
     docker/volumes.json                      # docker volume inspect of every volume
     docker/containers.txt                    # docker ps -a
@@ -44,6 +45,12 @@ Nothing here needs root, a daemon, or a network connection.
 `<ts>` is local time in `YYYY-MM-DDTHH-MM-SS` form. `--label NAME` prefixes it,
 so a drive can hold `pre-upgrade-2026-12-01T03-00-00` next to plain snapshots.
 
+Two files are markers, not data. `.shippi-snapshot` is created before anything
+else and is what `--prune` trusts to decide a directory belongs to this tool.
+`.shippi-complete` is written only after every component and the checksums
+succeeded, so an interrupted run is recognisable and can never be used as the
+source for hardlink reuse.
+
 A component's status in `MANIFEST.txt` is one of:
 
 - `ok`: it ran and succeeded;
@@ -62,20 +69,34 @@ One bad image does not lose the home snapshot.
   module cache, `node_modules`, Trash, `lost+found`, sockets and temp files)
   are excluded because they are large, reproducible, and not data.
   `.hermes`, `.config`, `.local/share`, `.ssh`, `work`, `stacks` and
-  `project-boards` are deliberately **not** excluded.
+  `project-boards` are deliberately **not** excluded. That last one is the
+  Tuiboard boards: plain markdown under `$HOME/project-boards`, so they are
+  covered by this mirror and need no component of their own.
 - **Docker images.** Named images are saved by tag with
   `docker save <tag> | gzip -1`, so the archive carries its `RepoTags` and
   `docker load` restores the name; saving a bare image ID would write
   `"RepoTags": null` and load back an untagged image. Every tag of an image ID
-  goes into the same archive, and the archive is immediately tested with
-  `gzip -t`. Dangling-only images are skipped because they have no usable
-  name. An image whose ID and name match the previous snapshot is hardlinked
-  instead of re-saved, so a static image set is paid for once.
+  goes into the same archive, and the archive name carries a hash of the whole
+  tag set: an image that gains a second tag gets a new name, so the new tag is
+  never silently left out of a snapshot. Dangling-only images are skipped
+  because they have no usable name.
+  Each archive is written to `<name>.partial` and renamed into place only after
+  the check passes, so a killed `docker save | gzip` cannot leave a truncated
+  file at the real path. The check reads the archive's own table of contents
+  and requires it to contain the recorded image ID: a tag that moved between
+  the listing and the save, or a truncated stream, fails the component instead
+  of producing a mislabelled backup.
+  An image whose archive name (image ID plus tag-set hash) matches one in the
+  previous *completed* snapshot is hardlinked instead of re-saved, so a static
+  image set is paid for once.
 - **Docker metadata.** Container inspection, the container list, volume list,
   disk usage, network list and the `docker info` summary are always written.
 - **Git repositories.** Every repository under `$HOME` becomes a full-history
-  bundle and is verified with `git bundle verify` while the repo is still on
-  the box. Uncommitted changes are counted in `repos.txt`.
+  bundle at `repos/<relpath>.bundle` and is verified with `git bundle verify`
+  while the repo is still on the box. Keeping the relative path means
+  `work/a/b` and `work/a__b` cannot collide; a pair of paths that would still
+  produce nested bundle paths fails the component instead of overwriting.
+  Uncommitted changes are counted in `repos.txt`.
 - **System context.** Hostname, OS release, dpkg selections, enabled systemd
   units, crontab, fstab, block devices and disk usage. All read-only.
 
@@ -119,9 +140,11 @@ One bad image does not lose the home snapshot.
 The first run is a full copy and costs roughly the size of `$HOME` plus the
 images. Later runs use `rsync --link-dest` against the previous snapshot of the
 same host: a file whose content and metadata did not change is hardlinked into
-the new snapshot instead of copied. Docker images whose archive has the same
-name and image ID as in the previous snapshot are hardlinked too, so an
-unchanged 4 GiB image set is not rewritten. The new snapshot only costs space
+the new snapshot instead of copied. Docker images whose archive name (image ID
+plus tag-set hash) is present in the previous *completed* snapshot are
+hardlinked too, so an unchanged 4 GiB image set is not rewritten. A snapshot
+without `.shippi-complete` is never a reuse source: its archives may be
+truncated. The new snapshot only costs space
 for changes, and deleting an old snapshot with `--prune` frees only the blocks
 no other snapshot still references.
 
@@ -134,6 +157,25 @@ a backup becomes data loss.
 Directories without the `.shippi-snapshot` marker are never deleted, even if
 they sit inside the host directory, and the snapshot a run just created is
 never pruned away.
+
+## Options
+
+- `--dest PATH` (or `SHIPPI_BACKUP_DEST`) - the drive to write to. Without it
+  an interactive run picks from the mounted filesystems; with no TTY it prints
+  the candidates and exits `2`.
+- `--list` - print the candidate drives as `path<TAB>fstype<TAB>free bytes` and
+  exit, so a script can choose one.
+- `--label NAME` - prefix the snapshot directory name.
+- `--prune N` (or `SHIPPI_BACKUP_KEEP`) - keep the N newest snapshots for this
+  host. `0`, the default, never deletes anything.
+- `--with-volumes` - also export the contents of every Docker volume through a
+  helper container (`SHIPPI_BACKUP_HELPER_IMAGE`, default `alpine:3`).
+- `--fast` - skip the post-copy home verification pass.
+- `--dry-run` - print the plan and write nothing, not even the snapshot
+  directory.
+- `--yes` - answer the free-space question with yes and never prompt.
+- `--allow-unmounted` - allow a destination on the same filesystem as `/`.
+- `--verify DIR` - verify an existing snapshot and exit.
 
 ## Safety rules
 
@@ -197,8 +239,21 @@ with `rsync`, `gzip`, `docker` and `git`.
    system and mount the old disk). From a shell that is not using the home
    directory you are about to overwrite:
 
+   First make sure the snapshot is **not inside the `$HOME` you are about to
+   overwrite**. `--dest "$HOME/backups"` is allowed, and in that case
+   `--delete` sees the snapshot as an extra receiver directory and removes it
+   along with the other backups while the copy runs. Move or copy the snapshot
+   to another filesystem first; the drive it came from is the simplest place.
+
    ```bash
    rsync -aHAX --numeric-ids --delete "$snap/home/" "$HOME/"
+   ```
+
+   If the snapshot cannot be moved, protect its subtree on the receiver side -
+   an excluded path is also excluded from `--delete`:
+
+   ```bash
+   rsync -aHAX --numeric-ids --delete --exclude=/backups "$snap/home/" "$HOME/"
    ```
 
    If restoring to a fresh user, create the user first, then run rsync as that
@@ -215,7 +270,8 @@ with `rsync`, `gzip`, `docker` and `git`.
    done
    ```
 
-   The archive names are `<repository>_<tag>-<shortid>.tar.gz`; the real image
+   The archive names are `<repository>_<tag>-<shortid>-<taghash>.tar.gz`; the
+   real image
    name and tag travel inside the archive, so `docker load` restores them.
 
 4. **Re-create containers and volumes.** The metadata is JSON and text, not a

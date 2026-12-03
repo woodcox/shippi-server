@@ -192,7 +192,10 @@ never pruned away.
   home snapshot.
 - Fewer than 1 GiB free is refused. If free space is below the estimated
   source size, the run asks first, or requires `--yes` when there is no
-  terminal.
+  terminal. The estimate counts `$HOME` only: Docker image archives and git
+  bundles are not included, so a first run can still need more space than the
+  estimate suggests. It is a warning, not a guarantee - a full disk fails the
+  run, it never corrupts a snapshot.
 - With stdin not a TTY and no destination, the candidate list is printed to
   stderr and the command exits `2` instead of waiting for a prompt.
 

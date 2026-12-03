@@ -143,8 +143,10 @@ same host: a file whose content and metadata did not change is hardlinked into
 the new snapshot instead of copied. Docker images whose archive name (image ID
 plus tag-set hash) is present in the previous *completed* snapshot are
 hardlinked too, so an unchanged 4 GiB image set is not rewritten. A snapshot
-without `.shippi-complete` is never a reuse source: its archives may be
-truncated. The new snapshot only costs space
+without `.shippi-complete` is never a reuse source: its archives and home
+mirror may be partial. Reuse (both `rsync --link-dest` and the Docker archive
+hardlinks) skips an incomplete snapshot and falls back to the newest completed
+one. The new snapshot only costs space
 for changes, and deleting an old snapshot with `--prune` frees only the blocks
 no other snapshot still references.
 

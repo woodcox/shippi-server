@@ -997,6 +997,114 @@ test_verify_includes_hidden_directory_bundles() {
   }
 }
 
+test_containerd_store_archive_is_accepted() {
+  # The containerd image store (Moby 28+) reports the *manifest* digest as the
+  # image ID, while the compat manifest.json's Config field holds the *config*
+  # digest. A config-only comparison would reject this valid archive; presence
+  # of the manifest digest in the listing plus a single-entry manifest is what
+  # accepts it.
+  local cbin="$ROOT/c8dbin" d="$ROOT/c8ddest" out rc s
+  mkdir -p "$cbin"
+  cat >"$cbin/docker" <<'SHIM'
+#!/usr/bin/env bash
+set -u
+MD=5555555555555555555555555555555555555555555555555555555555555555
+CD=6666666666666666666666666666666666666666666666666666666666666666
+case "${1:-}" in
+  info) printf 'Server Version: fake\n'; exit 0 ;;
+  image)
+    if [[ ${2:-} == ls ]]; then
+      printf 'sha256:%s\tfakeimage:latest\n' "$MD"
+      exit 0
+    fi
+    ;;
+  save)
+    tmp="$(mktemp -d)"
+    mkdir -p "$tmp/blobs/sha256"
+    printf '{"architecture":"amd64"}\n' >"$tmp/blobs/sha256/$CD"
+    printf '{"schemaVersion":2,"config":{"digest":"sha256:%s","size":100},"layers":[]}' "$CD" >"$tmp/blobs/sha256/$MD"
+    printf '[{"Config":"blobs/sha256/%s","RepoTags":["fakeimage:latest"],"Layers":[]}]' "$CD" >"$tmp/manifest.json"
+    printf '{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":"sha256:%s","size":100,"annotations":{"org.opencontainers.image.ref.name":"latest"}}]}' "$MD" >"$tmp/index.json"
+    tar -cf - -C "$tmp" ./manifest.json ./index.json ./blobs 2>/dev/null
+    rm -rf "$tmp"
+    exit 0
+    ;;
+esac
+exit 0
+SHIM
+  chmod +x "$cbin/docker"
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$cbin:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        a containerd-store archive exited %s, expected 0:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  grep -q '^  docker: ok$' "$s/MANIFEST.txt" || {
+    printf '        MANIFEST does not report docker as ok\n'
+    return 1
+  }
+  [[ -n "$(find "$s/docker/images" -name '*.tar.gz' -print -quit 2>/dev/null)" ]] || {
+    printf '        the valid archive was discarded\n'
+    return 1
+  }
+}
+
+test_failed_run_does_not_update_latest() {
+  local d="$ROOT/latestdest" failbin="$ROOT/latestfail" out rc h target
+  mkdir -p "$failbin"
+  printf '#!/usr/bin/env bash\n[[ ${1:-} == info ]] && exit 1\nexit 0\n' >"$failbin/docker"
+  chmod +x "$failbin/docker"
+
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)" || {
+    printf '        clean run failed:\n%s\n' "$out"
+    return 1
+  }
+  h="$(dirname "$(snapshot_of "$d")")"
+  target="$(readlink "$h/latest")"
+
+  sleep 1
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$failbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        failed run exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ "$(readlink "$h/latest")" == "$target" ]] || {
+    printf '        latest was repointed at a failed snapshot\n'
+    return 1
+  }
+}
+
+test_incomplete_snapshot_is_not_a_link_dest_source() {
+  local d="$ROOT/linkdest" out rc s1 s2 i1 i2
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)" || {
+    printf '        first backup failed:\n%s\n' "$out"
+    return 1
+  }
+  s1="$(snapshot_of "$d")"
+  i1="$(stat -c %i "$s1/home/work/project/file.txt")"
+
+  # Simulate an interrupted run: the snapshot exists but never completed.
+  rm -f -- "$s1/.shippi-complete"
+
+  sleep 1
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)" || {
+    printf '        second backup failed:\n%s\n' "$out"
+    return 1
+  }
+  s2="$(snapshot_of "$d")"
+  i2="$(stat -c %i "$s2/home/work/project/file.txt")"
+
+  [[ $i1 != "$i2" ]] || {
+    printf '        an incomplete snapshot was reused as a home link-dest source\n'
+    return 1
+  }
+}
+
 test_system_probe_failure_is_reported() {
   local sbin="$ROOT/sysfail" d="$ROOT/sysfaildest" out rc s
   mkdir -p "$sbin"
@@ -1156,6 +1264,9 @@ t 'an archive without the recorded id is rejected' test_archive_without_recorded
 t 'a tag moved between listing and save is rejected' test_tag_moved_between_listing_and_save_is_rejected
 t 'a failed archive rename fails the component'      test_failed_archive_rename_marks_component_failed
 t '--verify covers hidden-directory bundles'          test_verify_includes_hidden_directory_bundles
+t 'a containerd-store archive is accepted'            test_containerd_store_archive_is_accepted
+t 'a failed run does not repoint latest'              test_failed_run_does_not_update_latest
+t 'an incomplete snapshot is not a link-dest source'  test_incomplete_snapshot_is_not_a_link_dest_source
 t 'a failed system probe is reported'              test_system_probe_failure_is_reported
 t '--verify accepts a relative path'               test_verify_accepts_a_relative_path
 t 'sourcing the script is safe'                    test_sourcing_helpers_is_safe

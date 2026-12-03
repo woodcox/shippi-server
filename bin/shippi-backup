@@ -569,13 +569,20 @@ home_component() {
 # object holds only string and string-array fields, and tags, repositories and
 # digests never contain the JSON delimiters, so the array can be split on '}'
 # without splitting a value. Return 0 only when every tag in "$@" sits in the
-# RepoTags of the one entry whose Config embeds the recorded image digest: a
+# RepoTags of one single entry, i.e. the tags still all map onto one image. A
 # tag that moved to another image between the listing and the save lands in a
 # different entry and is rejected here, rather than silently mapping a restored
 # tag onto the wrong image.
-_archive_maps_tags() {
-  local archive="$1" digest="${2#sha256:}"; shift 2
-  local manifest entry found=0 tag needle
+#
+# This deliberately does not compare against the recorded image ID. That ID is
+# the config digest under the classic image store but the manifest/index digest
+# under the containerd image store (Moby 28+), and the compatibility
+# manifest.json's Config field always holds the config digest, so a
+# config-only comparison would reject a valid containerd archive. The caller
+# has already checked the recorded ID is present in the archive's listing.
+_archive_tags_share_one_image() {
+  local archive="$1"; shift
+  local manifest entry tag owner="" found_in
   local -a entries=()
 
   manifest="$(gzip -dc -- "$archive" 2>/dev/null | tar -xOf - manifest.json 2>/dev/null)"
@@ -585,17 +592,22 @@ _archive_maps_tags() {
   local IFS='}'
   read -ra entries <<<"$manifest"
 
-  for entry in "${entries[@]}"; do
-    [[ $entry == *'"Config"'* ]] || continue
-    if [[ $entry == *"$digest"* ]]; then
-      found=1
-      for tag in "$@"; do
-        needle="\"$tag\""
-        [[ $entry == *"$needle"* ]] || return 1
-      done
+  for tag in "$@"; do
+    found_in=""
+    for entry in "${entries[@]}"; do
+      [[ $entry == *'"RepoTags"'* ]] || continue
+      if [[ $entry == *"\"$tag\""* ]]; then
+        found_in="$entry"
+        break
+      fi
+    done
+    [[ -n $found_in ]] || return 1
+    if [[ -z $owner ]]; then
+      owner="$found_in"
+    elif [[ $owner != "$found_in" ]]; then
+      return 1
     fi
   done
-  (( found )) || return 1
   return 0
 }
 
@@ -710,17 +722,20 @@ docker_component() {
       # A tag can move between listing and save, so confirm the archive really
       # holds this image and maps every saved tag onto it. The listing pass
       # reads the whole table of contents, so a truncated gzip stream fails
-      # here; it works for OCI (blobs/sha256/<id>) and legacy (<id>.json)
-      # layouts alike. The tag->image mapping is checked against the archive's
-      # own manifest.json, not the listing: a tag that moved to another image
-      # still leaves the recorded ID present (via an unchanged tag) and would
-      # pass a presence-only grep.
+      # here, and the grep then requires the recorded image ID to be present.
+      # That ID is the config digest under the classic store but the
+      # manifest/index digest under the containerd store; either way its blob
+      # is named after it in the archive, so presence is store-agnostic. The
+      # tag->image mapping is then checked against the archive's own
+      # manifest.json: a tag that moved to another image still leaves the
+      # recorded ID present (via an unchanged tag) and would pass the grep.
       #
       # The listing goes to a file, not down a pipe into `grep -q`: grep exits
       # at the first match, the writers take SIGPIPE, and `set -o pipefail`
       # would then report a perfectly good archive as bad.
       if ( set +o pipefail; gzip -dc -- "$partial" 2>/dev/null | tar -t ) >"$listing_file" 2>/dev/null &&
-        _archive_maps_tags "$partial" "$id" "${tags[@]}"; then
+        grep -qF -- "${id#sha256:}" "$listing_file" &&
+        _archive_tags_share_one_image "$partial" "${tags[@]}"; then
         # A rename can still fail (read-only filesystem, full disk) after the
         # check passes. Treat it like a failed check: discard the archive and
         # mark the component, rather than reporting ok and pruning next to a
@@ -731,7 +746,7 @@ docker_component() {
           failed=1
         fi
       else
-        warn "image ${tags[0]}: saved archive is truncated or does not map its tags onto ${id#sha256:}; discarding it"
+        warn "image ${tags[0]}: saved archive is truncated, lacks the recorded image, or maps its tags onto different images; discarding it"
         rm -f -- "$partial"
         failed=1
       fi
@@ -1180,7 +1195,7 @@ print_plan() {
 }
 
 run_backup() {
-  local ts host_raw
+  local ts host_raw d
 
   BACKUP_ROOT="$DEST_ABS/shippi-backup"
   host_raw="$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || printf 'unknown-host')"
@@ -1195,7 +1210,17 @@ run_backup() {
 
   PREV_SNAPSHOT=""
   if [[ -d $HOST_DIR ]]; then
-    PREV_SNAPSHOT="$(list_snapshots_desc "$HOST_DIR" | head -n 1 || true)"
+    # Reuse (home --link-dest and docker archive hardlinks) must only ever come
+    # from a snapshot that actually finished. A FAILED or interrupted run lacks
+    # .shippi-complete, and its home/ or archives may be partial, so skip to
+    # the newest snapshot that carries the marker.
+    while IFS= read -r d; do
+      [[ -n $d ]] || continue
+      if [[ -f "$d/.shippi-complete" ]]; then
+        PREV_SNAPSHOT="$d"
+        break
+      fi
+    done < <(list_snapshots_desc "$HOST_DIR")
   fi
 
   if (( DRY_RUN )); then
@@ -1255,8 +1280,6 @@ run_backup() {
     failed=1
   fi
 
-  set_latest "$HOST_DIR" "$SNAP_NAME"
-
   for component in home docker repos system; do
     case "${STATUS[$component]:-unknown}" in
       FAILED:*) failed=1 ;;
@@ -1285,7 +1308,14 @@ run_backup() {
   fi
 
   say "snapshot: $SNAP_DIR"
-  say "latest:   $HOST_DIR/latest -> $SNAP_NAME"
+
+  # latest must not point at a snapshot with a FAILED component: the restore
+  # runbook tells users never to restore from one, so a half-good snapshot must
+  # not become the default. Only a clean run repoints it.
+  if (( failed == 0 )); then
+    set_latest "$HOST_DIR" "$SNAP_NAME"
+    say "latest:   $HOST_DIR/latest -> $SNAP_NAME"
+  fi
 
   if (( failed )); then
     return 1

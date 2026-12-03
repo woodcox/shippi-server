@@ -69,6 +69,7 @@ page_commands() {
   cmd "shippi-setup"   "Set git name, email and GitHub CLI auth"
   cmd "shippi-ssh"     "Add SSH key for remote access"
   cmd "shippi-harden"  "Run the security hardening tool (asks for sudo; try --dry-run first)"
+  cmd "shippi-backup"  "Back up home, Docker images and git repos to a drive"
 
   section "AI Tools"
   cmd "oc"  "opencode"

@@ -89,23 +89,35 @@ section() {
 # limit. Returns non-zero for every failure mode, because callers turn the
 # result straight into a download URL: a rate limit, an offline host or a
 # repo without releases would otherwise install a tarball named after the
-# error response.
+# error response. Every request is bounded by a deadline, because `gh api`
+# has no timeout flag of its own and a lookup must not hang the installer;
+# a truncated response is rejected even when it happens to contain a tag.
 github_latest_tag() {
   local repo="$1"
-  local url tag
+  local url tag body
+  local timeout_s="${GITHUB_LOOKUP_TIMEOUT:-20}"
 
   url="https://api.github.com/repos/${repo}/releases/latest"
 
-  if command -v gh &>/dev/null && gh auth status &>/dev/null; then
-    tag="$(gh api -q '.tag_name' "$url" 2>/dev/null)" || return 1
+  if command -v gh &>/dev/null && timeout "$timeout_s" gh auth status &>/dev/null; then
+    tag="$(timeout "$timeout_s" gh api -q '.tag_name' "$url" 2>/dev/null)" || return 1
   else
-    tag="$(curl -fsSL -H 'Accept: application/vnd.github+json' "$url" 2>/dev/null \
-      | grep -Po '"tag_name": *"\K[^"]+' || true)"
+    # Capture the body into a variable first, so curl's exit status survives
+    # to the guard below. Piping curl straight into grep would let a response
+    # cut off mid-body still yield a tag, and would hide a curl timeout behind
+    # grep's success.
+    body="$(curl -fsSL --connect-timeout 5 --max-time "$timeout_s" \
+      -H 'Accept: application/vnd.github+json' "$url" 2>/dev/null)" || return 1
+    # Parse the tag from the captured body. An error body has no tag_name, so
+    # a failed parse (or an empty one) is the refusal that the old `{`/`[`
+    # scalar check used to provide.
+    tag="$(printf '%s\n' "$body" | grep -m1 -Po '"tag_name": *"\K[^"]+')" || return 1
   fi
 
-  # gh echoes the raw response body on an HTTP error, so a plausible-looking
-  # but non-scalar result still has to be rejected.
-  [[ -n $tag && $tag != '{'* && $tag != '['* ]] || return 1
+  # jq renders a missing `.tag_name` as `null` (or nothing), e.g. when the
+  # response is an error body with no release, and `gh api` still exits zero.
+  # Reject it here rather than handing the caller a tag that never existed.
+  [[ -n "$tag" && "$tag" != null ]] || return 1
 
   printf '%s\n' "$tag"
 }
@@ -239,6 +251,7 @@ run_installation() {
   section "Install optional tools..."
   install_optional_tuiboard
   install_optional_hunk
+  install_optional_tailcat
 
   # Setup Docker group with optional root level access
   install_docker
@@ -287,6 +300,7 @@ source "$INSTALLER_DIR/install/docker.sh"
 source "$INSTALLER_DIR/install/runtime.sh"
 source "$INSTALLER_DIR/install/config.sh"
 source "$INSTALLER_DIR/install/gh-binary.sh"
+source "$INSTALLER_DIR/install/tailcat.sh"
 source "$INSTALLER_DIR/install/ai-tools.sh"
 
 run_installation

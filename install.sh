@@ -114,6 +114,11 @@ github_latest_tag() {
     tag="$(printf '%s\n' "$body" | grep -m1 -Po '"tag_name": *"\K[^"]+')" || return 1
   fi
 
+  # jq renders a missing `.tag_name` as `null` (or nothing), e.g. when the
+  # response is an error body with no release, and `gh api` still exits zero.
+  # Reject it here rather than handing the caller a tag that never existed.
+  [[ -n "$tag" && "$tag" != null ]] || return 1
+
   printf '%s\n' "$tag"
 }
 

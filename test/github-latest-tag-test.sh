@@ -164,6 +164,16 @@ echo "=== G8: stdout carries only the tag, stderr stays empty ==="
 run_lookup FAKE_GH_AUTH=1 FAKE_GH_BODY=v0.8.0
 check "tag on stdout only" '[[ $OUT == v0.8.0 && -z $ERR ]]'
 
+echo "=== G9: gh prints null with exit zero -> non-zero, empty output ==="
+run_lookup FAKE_GH_AUTH=1 FAKE_GH_BODY=null FAKE_GH_RC=0
+check "non-zero"     '[[ $RC -ne 0 ]]'
+check "empty output" '[[ -z $OUT ]]'
+
+echo "=== G10: gh prints an empty tag with exit zero -> non-zero, empty output ==="
+run_lookup FAKE_GH_AUTH=1 FAKE_GH_BODY='' FAKE_GH_RC=0
+check "non-zero"     '[[ $RC -ne 0 ]]'
+check "empty output" '[[ -z $OUT ]]'
+
 echo
 echo "passed: $PASS  failed: $FAIL"
 echo "$PASS/$((PASS + FAIL)) passed"

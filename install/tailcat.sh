@@ -21,22 +21,29 @@
 # the copy this module owns.
 TAILCAT_BIN="$HOME/.local/bin/tailcat"
 
+# Normalise a tailcat binary's --version output for comparison: first line
+# only, then the leading v dropped. Releases print "v0.8.0" while asset names
+# and tag comparisons use "0.8.0", and a multi-line "version" would poison
+# every comparison.
+_tailcat_version_of() {
+  local path="$1"
+  local out
+
+  [ -x "$path" ] || return 1
+  out="$("$path" --version 2>/dev/null)" || return 1
+  out="${out%%$'\n'*}"
+  out="${out#v}"
+  [ -n "$out" ] || return 1
+  printf '%s\n' "$out"
+}
+
 # Version of the managed install, empty when there is none.
 #
 # The probe is the managed binary rather than `command -v`: a .deb copy is
 # somebody else's package, and treating it as ours would either skip an
 # install the user asked for or update a file outside our ownership.
 _tailcat_installed_version() {
-  local out
-
-  [ -x "$TAILCAT_BIN" ] || return 1
-  out="$("$TAILCAT_BIN" --version 2>/dev/null)" || return 1
-  # First line only: a multi-line "version" would poison every comparison.
-  out="${out%%$'\n'*}"
-  # Releases print "v0.8.0"; asset names and tag comparisons use "0.8.0".
-  out="${out#v}"
-  [ -n "$out" ] || return 1
-  printf '%s\n' "$out"
+  _tailcat_version_of "$TAILCAT_BIN"
 }
 
 # Policy, kept separate so the test suite can exercise it without a network,
@@ -66,7 +73,7 @@ _tailcat_action() {
 install_optional_tailcat() {
   section "Optional tailcat..."
 
-  local arch asset base checksums tmpdir installed latest action foreign
+  local arch asset base checksums tmpdir installed latest action foreign staged
 
   # detect_arch exits inside the command substitution for an unsupported
   # machine. Catch that so an optional tool cannot take the installer with it.
@@ -169,12 +176,16 @@ install_optional_tailcat() {
     echo "Error: sha256sum not found; refusing to install ${asset} unverified" >&2
     return 0
   fi
-  if [ "$(grep -c " tailcat_${latest}_linux_${arch}.tar.gz\$" "$checksums" 2>/dev/null || true)" -ne 1 ]; then
+  # Count the asset's checksum line by exact filename, not by regex. The old
+  # unescaped grep treated the asset name as a pattern, so a decoy like
+  # tailcat_0.8.0_linux_arm64xtar.gz matched the arm64 line's `.` wildcards and
+  # double-counted. awk field equality has no wildcards to be fooled by.
+  if [ "$(awk -v asset="$asset" '$2 == asset { n++ } END { print n + 0 }' "$checksums")" -ne 1 ]; then
     rm -rf "$tmpdir"
     echo "Error: checksums.txt has no unique entry for ${asset}" >&2
     return 0
   fi
-  if ! (cd "$tmpdir" && grep " tailcat_${latest}_linux_${arch}.tar.gz\$" checksums.txt | sha256sum -c -); then
+  if ! (cd "$tmpdir" && awk -v asset="$asset" '$2 == asset' checksums.txt | sha256sum -c -); then
     rm -rf "$tmpdir"
     echo "Error: sha256 verification failed for ${asset}; refusing to install it" >&2
     return 0
@@ -191,17 +202,38 @@ install_optional_tailcat() {
     echo "Error: could not create $HOME/.local/bin for tailcat" >&2
     return 0
   fi
-  if ! install -m 0755 "$tmpdir/tailcat" "$TAILCAT_BIN"; then
+
+  # Stage the binary under a throwaway name and prove it runs before it
+  # replaces the managed copy. Installing straight onto $TAILCAT_BIN would
+  # truncate the working binary the instant the copy started, so a copy that
+  # dies part-way (ENOSPC on a full disk) would leave nothing to restore.
+  # Every failure before the rename removes only the staged file, so an
+  # existing tailcat survives an abort and no *.new.* file is left behind.
+  staged="$TAILCAT_BIN.new.$$"
+  if ! install -m 0755 "$tmpdir/tailcat" "$staged"; then
+    rm -f "$staged"
     rm -rf "$tmpdir"
     echo "Error: could not install tailcat to $HOME/.local/bin" >&2
     return 0
   fi
 
-  rm -rf "$tmpdir"
-
-  if ! installed="$(_tailcat_installed_version)" || [ -z "$installed" ]; then
-    echo "Error: tailcat was installed, but --version reported nothing" >&2
+  # Probe the staged copy, not the managed path: a fresh install has no managed
+  # copy yet, and an update must not report the version of the binary it is
+  # about to replace.
+  if ! installed="$(_tailcat_version_of "$staged")"; then
+    rm -f "$staged"
+    rm -rf "$tmpdir"
+    echo "Error: staged tailcat failed its --version probe; leaving any installed copy in place" >&2
     return 0
   fi
+
+  rm -rf "$tmpdir"
+
+  if ! mv -f "$staged" "$TAILCAT_BIN"; then
+    rm -f "$staged"
+    echo "Error: could not install tailcat to $HOME/.local/bin" >&2
+    return 0
+  fi
+
   echo "✓ tailcat ${installed}"
 }

@@ -32,7 +32,7 @@ SCRIPT_BIN="$(command -v script)"
 SETSID_BIN="$(command -v setsid)"
 BASH_BIN="$(command -v bash)"
 
-SANDBOX="$(mktemp -d)"
+SANDBOX="$(mktemp -d)" || { echo "Error: could not create the test sandbox" >&2; exit 1; }
 trap 'rm -rf "$SANDBOX"' EXIT
 BIN="$SANDBOX/bin"
 SYSTOOLS="$SANDBOX/systools"
@@ -42,7 +42,7 @@ mkdir -p "$BIN" "$SYSTOOLS" "$LOGS"
 
 # A PATH holding only the tools the module and the fakes call, so "gum is
 # missing" can be simulated on a box where the real gum exists in /usr/bin.
-for tool in basename cat chmod grep head install ls mkdir mktemp rm sort stat tail; do
+for tool in awk basename cat chmod grep head install ls mkdir mktemp mv rm sort stat tail; do
   ln -s "$(command -v "$tool")" "$SYSTOOLS/$tool"
 done
 
@@ -114,6 +114,10 @@ case "$url" in
           printf '%s  %s\n' "deadbeef" \
             "tailcat_${version}_linux_${FAKE_ASSET_ARCH:-arm64}.tar.gz" >"$out"
         fi
+        if [ "${FAKE_DECOY_LINE:-0}" = "1" ]; then
+          printf '%s  %s\n' "deadbeef" \
+            "tailcat_${version}_linux_${FAKE_ASSET_ARCH:-arm64}xtar.gz" >>"$out"
+        fi
         ;;
       *.tar.gz)
         if [ "${FAKE_DOWNLOAD_RESULT:-0}" != "0" ]; then
@@ -157,8 +161,13 @@ case " $* " in
   *) echo "tar: unexpected members: $*" >&2; exit 3 ;;
 esac
 {
-  printf '#!/bin/bash\n'
-  printf 'echo "v%s"\n' "${FAKE_ARTIFACT_VERSION:-0.0.0}"
+  if [ "${FAKE_ARTIFACT_FAIL:-0}" = "1" ]; then
+    printf '#!/bin/bash\n'
+    printf 'exit 1\n'
+  else
+    printf '#!/bin/bash\n'
+    printf 'echo "v%s"\n' "${FAKE_ARTIFACT_VERSION:-0.0.0}"
+  fi
 } >"$dir/tailcat"
 chmod +x "$dir/tailcat"
 FAKE
@@ -181,7 +190,22 @@ done
 exit 0
 FAKE
 
-chmod +x "$BIN/uname" "$BIN/gum" "$BIN/curl" "$BIN/tar" "$BIN/sha256sum"
+# install: records the call and fails with an ENOSPC-style message when
+# $FAKE_INSTALL_FAIL is set, otherwise execs the real install (its path is
+# baked in here, since the inner PATH has no /usr/bin to look it up in).
+REAL_INSTALL="$(command -v install)"
+cat >"$BIN/install" <<FAKE
+#!/bin/bash
+set -uo pipefail
+printf 'install %s\n' "\$*" >>"\${FAKE_LOG:?}"
+if [ "\${FAKE_INSTALL_FAIL:-0}" = "1" ]; then
+  echo "install: failed to copy: No space left on device" >&2
+  exit 1
+fi
+exec "$REAL_INSTALL" "\$@"
+FAKE
+
+chmod +x "$BIN/uname" "$BIN/gum" "$BIN/curl" "$BIN/tar" "$BIN/sha256sum" "$BIN/install"
 
 cat >"$RUNNER" <<'RUNNER'
 set -uo pipefail
@@ -305,6 +329,10 @@ check "downloads checksums.txt"     'grep -q "releases/download/v0.8.0/checksums
 check "verifies with sha256sum"     'grep -q "^sha256sum -c -" "$LOG"'
 check "extracts only tailcat"       'grep -q "^tar .* tailcat$" "$LOG"'
 check "installs 0755"               '[[ -x "$H/.local/bin/tailcat" && $(stat -c %a "$H/.local/bin/tailcat") == 755 ]]'
+check "installs to a staged path"   'grep -Fq "$H/.local/bin/tailcat.new." "$LOG"'
+check "never installs straight onto the managed path" \
+  'dest=$(awk "/^install /{print \$NF}" "$LOG"); [[ $dest != "$H/.local/bin/tailcat" ]]'
+check "no staged file left behind"  '[[ -z "$(ls "$H/.local/bin"/tailcat.new.* 2>/dev/null)" ]]'
 check "reports the new version"     'grep -q "✓ tailcat 0.8.0" <<<"$OUT"'
 check "temp dir cleaned up"         '[[ -z "$(ls -A "$TMPCASE")" ]]'
 
@@ -334,6 +362,22 @@ check "does not ask again"     '! grep -q "^confirm" "$LOG"'
 check "downloads 0.8.0"        'grep -q "releases/download/v0.8.0/tailcat_0.8.0_linux_arm64.tar.gz" "$LOG"'
 check "reports the new version" 'grep -q "✓ tailcat 0.8.0" <<<"$OUT"'
 check "binary reports 0.8.0"   '[[ $("$H/.local/bin/tailcat" --version) == v0.8.0 ]]'
+
+echo "=== T3b: update artifact fails --version -> previous copy kept ==="
+H="$(fresh t3b 0.7.0)"
+run "$H" FAKE_LATEST=0.8.0 FAKE_ARTIFACT_FAIL=1 FAKE_ARTIFACT_VERSION=0.8.0
+check "exit zero"                    '[[ $RC -eq 0 ]]'
+check "reports the probe failure"    'grep -q "staged tailcat failed its --version probe" <<<"$OUT"'
+check "keeps v0.7.0"                 '[[ $("$H/.local/bin/tailcat" --version) == v0.7.0 ]]'
+check "no staged file left"          '[[ -z "$(ls "$H/.local/bin"/tailcat.new.* 2>/dev/null)" ]]'
+
+echo "=== T3c: install fails (ENOSPC) -> previous copy kept ==="
+H="$(fresh t3c 0.7.0)"
+run "$H" FAKE_LATEST=0.8.0 FAKE_INSTALL_FAIL=1 FAKE_ARTIFACT_VERSION=0.8.0
+check "exit zero"                    '[[ $RC -eq 0 ]]'
+check "reports the install failure"  'grep -q "could not install tailcat to" <<<"$OUT"'
+check "keeps v0.7.0"                 '[[ $("$H/.local/bin/tailcat" --version) == v0.7.0 ]]'
+check "no staged file left"          '[[ -z "$(ls "$H/.local/bin"/tailcat.new.* 2>/dev/null)" ]]'
 
 echo "=== T4: managed version newer than the release -> never downgraded ==="
 H="$(fresh t4 0.9.0)"
@@ -370,7 +414,24 @@ check "no binary"            '[[ ! -e "$H/.local/bin/tailcat" ]]'
 check "never extracts"       '! grep -q "^tar " "$LOG"'
 check "temp dir cleaned up"  '[[ -z "$(ls -A "$TMPCASE")" ]]'
 
-echo "=== T7b: sha256sum missing -> fail closed, nothing installed ==="
+echo "=== T7b: decoy checksum line present -> exact match still installs ==="
+H="$(fresh t7c)"
+run "$H" FAKE_LATEST=0.8.0 FAKE_DECOY_LINE=1 FAKE_ARTIFACT_VERSION=0.8.0
+check "exit zero"               '[[ $RC -eq 0 ]]'
+check "reports the new version" 'grep -q "✓ tailcat 0.8.0" <<<"$OUT"'
+check "binary reports 0.8.0"    '[[ $("$H/.local/bin/tailcat" --version) == v0.8.0 ]]'
+check "no staged file left"     '[[ -z "$(ls "$H/.local/bin"/tailcat.new.* 2>/dev/null)" ]]'
+
+echo "=== T7c: only a decoy line -> no unique entry ==="
+H="$(fresh t7d)"
+run "$H" FAKE_LATEST=0.8.0 FAKE_NO_CHECKSUM_LINE=1 FAKE_DECOY_LINE=1 FAKE_ARTIFACT_VERSION=0.8.0
+check "exit zero"                '[[ $RC -eq 0 ]]'
+check "reports the missing line" 'grep -q "no unique entry for tailcat_0.8.0_linux_arm64.tar.gz" <<<"$OUT"'
+check "no binary"                '[[ ! -e "$H/.local/bin/tailcat" ]]'
+check "never extracts"           '! grep -q "^tar " "$LOG"'
+check "temp dir cleaned up"      '[[ -z "$(ls -A "$TMPCASE")" ]]'
+
+echo "=== T7d: sha256sum missing -> fail closed, nothing installed ==="
 H="$(fresh t7b)"
 mv "$BIN/sha256sum" "$BIN/sha256sum.off"
 run "$H" FAKE_LATEST=0.8.0 FAKE_ARTIFACT_VERSION=0.8.0

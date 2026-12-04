@@ -31,7 +31,7 @@ SCRIPT_BIN="$(command -v script)"
 SETSID_BIN="$(command -v setsid)"
 BASH_BIN="$(command -v bash)"
 
-SANDBOX="$(mktemp -d)"
+SANDBOX="$(mktemp -d)" || exit 1
 trap 'rm -rf "$SANDBOX"' EXIT
 BIN="$SANDBOX/bin"
 SYSTOOLS="$SANDBOX/systools"
@@ -41,7 +41,7 @@ mkdir -p "$BIN" "$SYSTOOLS" "$LOGS"
 
 # A PATH holding only the tools the module and the fakes call, so "gum is
 # missing" can be simulated on a box where the real gum exists in /usr/bin.
-for tool in head mktemp rm mkdir chmod cat jq sort tail; do
+for tool in head mktemp rm mkdir chmod cat jq sort tail timeout sleep; do
   ln -s "$(command -v "$tool")" "$SYSTOOLS/$tool"
 done
 
@@ -114,10 +114,16 @@ FAKE
 # sh: stands in for the upstream installer. Records its arguments, then either
 # fails ($FAKE_INSTALL_RESULT=1) or plants a devcontainer binary that reports
 # $FAKE_INSTALLED_VERSION, mimicking what the real installer leaves behind.
+# FAKE_INSTALL_SLEEP makes it hang, so the module's deadline can be tested
+# without waiting for a real stalled download.
 cat >"$BIN/sh" <<'FAKE'
 #!/bin/bash
 set -uo pipefail
 printf 'sh %s\n' "$*" >>"${FAKE_LOG:?}"
+
+if [ "${FAKE_INSTALL_SLEEP:-0}" != "0" ]; then
+  sleep "$FAKE_INSTALL_SLEEP"
+fi
 
 if [ "${FAKE_INSTALL_RESULT:-0}" != "0" ]; then
   echo "sh: installer failed" >&2
@@ -398,6 +404,18 @@ echo "=== T14: wiring ==="
 check "installer sources the module"        'grep -q "install/devcontainers.sh" "$TEST_DIR/install.sh"'
 check "installer runs the optional step"    'grep -q "install_optional_devcontainer_cli" "$TEST_DIR/install.sh"'
 check "shell envs puts it on PATH"          'grep -qx "export PATH=\"\$HOME/.devcontainers/bin:\$PATH\"" "$TEST_DIR/config/shell/envs"'
+
+echo "=== T15: a stalled upstream installer is killed by the deadline ==="
+H="$(fresh t15)"
+SECONDS=0
+run "$H" FAKE_NPM_VERSION=0.91.0 FAKE_INSTALL_SLEEP=30 FAKE_INSTALLED_VERSION=0.91.0 DEVCONTAINER_INSTALL_TIMEOUT=1
+ELAPSED=$SECONDS
+check "exit zero, the run continues"   '[[ $RC -eq 0 ]]'
+check "names the deadline"             'grep -q "the devcontainer installer timed out after 1s" <<<"$OUT"'
+check "no false success"               '! grep -q "✓ devcontainer" <<<"$OUT"'
+check "stopped near the deadline"      '[[ $ELAPSED -lt 15 ]]'
+check "temp dir cleaned up"            '[[ -z "$(ls -A "$TMPCASE")" ]]'
+check "killed before it installed"     '[[ ! -e "$H/.devcontainers/bin/devcontainer" ]]'
 
 echo
 echo "passed: $PASS  failed: $FAIL"

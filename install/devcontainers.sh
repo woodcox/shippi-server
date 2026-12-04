@@ -142,11 +142,28 @@ install_optional_devcontainer_cli() {
     return 0
   fi
 
+  # The upstream installer makes its own curl calls (nodejs.org index, the Node
+  # tarball, the CLI tarball) and none of them sets a deadline, so the
+  # --max-time values above cannot bound it: a connection that stalls mid-body
+  # would hang the whole Shippi run. timeout(1) also kills the installer's
+  # children, which a bare alarm would leave behind. Ten minutes covers a Node
+  # download on a slow Pi link without letting a dead mirror block forever.
+  local limit="${DEVCONTAINER_INSTALL_TIMEOUT:-600}" rc=0
+  local -a deadline=()
+  if command -v timeout &>/dev/null; then
+    deadline=(timeout "$limit")
+  fi
+
   # Explicit --version and --prefix: the installer's defaults are Node 20 and
   # ~/.devcontainers, but neither may drift with the script's own releases.
-  if ! sh "$script" --version "$latest" --prefix "$DEVCONTAINER_PREFIX"; then
+  "${deadline[@]}" sh "$script" --version "$latest" --prefix "$DEVCONTAINER_PREFIX" || rc=$?
+  if [ "$rc" -ne 0 ]; then
     rm -rf "$tmpdir"
-    echo "Error: the devcontainer installer failed" >&2
+    if [ "$rc" -eq 124 ]; then
+      echo "Error: the devcontainer installer timed out after ${limit}s" >&2
+    else
+      echo "Error: the devcontainer installer failed" >&2
+    fi
     return 0
   fi
   rm -rf "$tmpdir"

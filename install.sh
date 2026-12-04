@@ -122,6 +122,66 @@ github_latest_tag() {
   printf '%s\n' "$tag"
 }
 
+# ---- Shared helpers for GitHub-release binary installs --------------------
+# The per-binary modules (install/gh-binary.sh, install/tailcat.sh) all walk
+# the same three steps around a GitHub release: resolve the latest tag, pull
+# the asset into a temp dir, and drop the result into ~/.local/bin. These
+# helpers hold that shape once, so a fix (timeout, error message, URL scheme)
+# lands in one place instead of five.
+
+# Resolve a repo's latest release tag and drop the leading `v` that tags carry
+# but asset filenames do not. Prints the bare version; returns non-zero (with
+# a message on stderr) when resolution fails, so each caller's guard decides
+# whether to abort (mandatory) or degrade (optional).
+_latest_release() {
+  local repo="$1"
+  local label="${2:-$repo}"
+  local version
+
+  if ! version="$(github_latest_tag "$repo")"; then
+    echo "Error: could not determine the latest ${label} release (GitHub API unreachable or rate limited)" >&2
+    return 1
+  fi
+  printf '%s\n' "${version#v}"
+}
+
+# Download one GitHub release asset into a fresh temp dir and print that dir,
+# which the caller then extracts from and removes. A failed download cleans up
+# after itself and returns non-zero.
+_github_release_fetch() {
+  local repo="$1" version="$2" asset="$3"
+  local url tmpdir
+
+  url="https://github.com/${repo}/releases/download/v${version}/${asset}"
+  if ! tmpdir="$(mktemp -d)"; then
+    echo "Error: could not create a temporary directory for ${asset}" >&2
+    return 1
+  fi
+  # Bound the download the way github_latest_tag bounds its lookups: a stalled
+  # connection must not hang the installer. tailcat already carries the same
+  # deadline on its own downloads.
+  if ! curl -fL --connect-timeout 10 --max-time 60 "$url" -o "$tmpdir/${asset}"; then
+    rm -rf "$tmpdir"
+    echo "Error: could not download ${asset} from ${repo} v${version}" >&2
+    return 1
+  fi
+  printf '%s\n' "$tmpdir"
+}
+
+# Install one or more staged files into ~/.local/bin under their own names,
+# creating the directory first. Returns non-zero on failure so the caller can
+# clean up its temp dir.
+_install_local_bin() {
+  mkdir -p "$HOME/.local/bin" || {
+    echo "Error: could not create $HOME/.local/bin" >&2
+    return 1
+  }
+  install -m 0755 "$@" "$HOME/.local/bin/" || {
+    echo "Error: could not install into $HOME/.local/bin" >&2
+    return 1
+  }
+}
+
 # Keep the git identity out of the file this installer owns.
 # When ~/.gitconfig does not exist, `git config --global` (which git-id runs)
 # writes into ~/.config/git/config instead, and the config copies below

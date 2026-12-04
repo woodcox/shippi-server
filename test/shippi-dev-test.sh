@@ -281,6 +281,14 @@ check "editor cwd is the project"     'grep -q "^fresh cwd=$P " "$LOG"'
 check "editor PATH has the prefix"    'grep -q "^fresh cwd=.*path=$H/.devcontainers/bin:" "$LOG"'
 check "says Fresh will offer attach"  'grep -q "Reopen in Container" <<<"$OUT"'
 
+echo "=== T9b: a CLI already on PATH is the one Fresh is handed ==="
+H="$(new_home t9b with-cli)"
+P="$(new_project t9b devcontainer)"
+run "$H" "$P"
+check "exit zero"                     '[[ $RC -eq 0 ]]'
+check "editor PATH starts at the CLI"  'grep -q "^fresh cwd=$P path=$BIN:" "$LOG"'
+check "prefix is not put in front"     '! grep -q "^fresh cwd=.*path=$H/.devcontainers" "$LOG"'
+
 echo "=== T10: Fresh missing -> container stays up, command still fails ==="
 H="$(new_home t10)"
 P="$(new_project t10 devcontainer)"
@@ -319,6 +327,8 @@ P="$(new_project t13 single-file)"
 run "$H" "$P"
 check "exit zero"                  '[[ $RC -eq 0 ]]'
 check "warns about the path"       'grep -q "Fresh only attaches for .devcontainer/devcontainer.json" <<<"$OUT"'
+check "does not promise attach"    '! grep -q "Reopen in Container" <<<"$OUT"'
+check "says how to fix it"         'grep -q "move it to .devcontainer/devcontainer.json" <<<"$OUT"'
 check "did not scaffold"           '[[ ! -e "$P/.devcontainer/devcontainer.json" ]]'
 check "still built"                'grep -q "^devcontainer up " "$LOG"'
 

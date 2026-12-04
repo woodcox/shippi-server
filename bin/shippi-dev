@@ -70,6 +70,7 @@ json_escape() {
   s="${s//\\/\\\\}"
   s="${s//\"/\\\"}"
   s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/\\r}"
   s="${s//$'\t'/\\t}"
   printf '%s' "$s"
 }
@@ -164,13 +165,18 @@ main() {
   cli="$(resolve_devcontainer)" ||
     die "the devcontainer CLI is not installed; run install.sh and accept 'Install Dev Container CLI (devcontainer)?'"
 
-  # Inherited by the Fresh process exec'd below; this is the whole reason the
-  # helper exists rather than telling the user to run two commands.
-  export PATH="$DEVCONTAINER_PREFIX/bin:$PATH"
+  # Put the CLI's own directory first for the Fresh process, and only that
+  # one: prepending the Shippi prefix unconditionally would hand Fresh a
+  # different binary than the one that just built the container whenever a
+  # system-wide install won the PATH lookup above.
+  case "$cli" in
+    */*) export PATH="${cli%/*}:$PATH" ;;
+  esac
 
-  local config="$dir/.devcontainer/devcontainer.json"
+  local config="$dir/.devcontainer/devcontainer.json" attachable=1
   if [ ! -f "$config" ]; then
     if [ -f "$dir/.devcontainer.json" ]; then
+      attachable=0
       printf 'Note: Fresh only attaches for .devcontainer/devcontainer.json, so it will not offer to attach for %s\n' \
         "$dir/.devcontainer.json" >&2
     else
@@ -192,12 +198,16 @@ main() {
   fi
 
   if ! command -v fresh >/dev/null 2>&1; then
-    printf 'The container is up, but Fresh is not installed, so there is nothing to attach.\nInstall it with install.sh, or open a shell with:\n  %s exec --workspace-folder %q\n' \
+    printf 'The container is up, but Fresh is not installed, so there is nothing to attach.\nInstall it with install.sh, or open a shell with:\n  %q exec --workspace-folder %q\n' \
       "$cli" "$dir" >&2
     exit 1
   fi
 
-  printf 'Container up. Fresh will offer "Reopen in Container"; if it does not, run Dev Container: Attach (Ctrl+P).\n'
+  if [ "$attachable" -eq 1 ]; then
+    printf 'Container up. Fresh will offer "Reopen in Container"; if it does not, run Dev Container: Attach (Ctrl+P).\n'
+  else
+    printf 'Container up. Fresh will not attach for .devcontainer.json; move it to .devcontainer/devcontainer.json to get the container inside the editor.\n'
+  fi
   cd "$dir"
   exec fresh .
 }

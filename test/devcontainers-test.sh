@@ -417,6 +417,13 @@ check "stopped near the deadline"      '[[ $ELAPSED -lt 15 ]]'
 check "temp dir cleaned up"            '[[ -z "$(ls -A "$TMPCASE")" ]]'
 check "killed before it installed"     '[[ ! -e "$H/.devcontainers/bin/devcontainer" ]]'
 
+echo "=== T16: a malformed DEVCONTAINER_INSTALL_TIMEOUT falls back to 600 ==="
+H="$(fresh t16)"
+run "$H" FAKE_NPM_VERSION=0.91.0 FAKE_INSTALLED_VERSION=0.91.0 DEVCONTAINER_INSTALL_TIMEOUT=10m
+check "exit zero"             '[[ $RC -eq 0 ]]'
+check "names the setting"     'grep -q "is not a whole number of seconds" <<<"$OUT"'
+check "installs anyway"       'grep -q "✓ devcontainer 0.91.0" <<<"$OUT"'
+
 echo
 echo "passed: $PASS  failed: $FAIL"
 [[ $FAIL -eq 0 ]]

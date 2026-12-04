@@ -149,6 +149,13 @@ install_optional_devcontainer_cli() {
   # children, which a bare alarm would leave behind. Ten minutes covers a Node
   # download on a slow Pi link without letting a dead mirror block forever.
   local limit="${DEVCONTAINER_INSTALL_TIMEOUT:-600}" rc=0
+  # timeout(1) rejects a garbage duration with its own exit code, which would
+  # read as "the installer failed"; check here so the message is about the
+  # setting the user actually got wrong.
+  if ! [[ $limit =~ ^[1-9][0-9]*$ ]]; then
+    echo "Warning: DEVCONTAINER_INSTALL_TIMEOUT='${limit}' is not a whole number of seconds; using 600" >&2
+    limit=600
+  fi
   local -a deadline=()
   if command -v timeout &>/dev/null; then
     deadline=(timeout "$limit")

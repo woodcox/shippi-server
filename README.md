@@ -27,6 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/woodcox/shippi-server/main/install.
 - **Optional editor**: [Fresh](https://getfresh.dev) (`~/.local/bin/fresh`)
 - **Dev tools**: bun, docker, git, github-cli, lazygit, lazydocker, mise, herdr, btop, jq and kitty-terminfo
 - **Optional AI tools**: opencode, claude-code, hermes-agent and [opencode-quota](https://github.com/slkiser/opencode-quota) for OpenCode Go usage limits
+- **Optional Dev Container CLI**: [`devcontainer`](https://containers.dev), so a project's `devcontainer.json` builds and runs without its toolchain on the host; `shippi-dev` opens such a project in Fresh, which attaches its terminal, files, and LSP servers to the container
 - **Optional productivity tools**: [tuiboard](https://tuiboard.nazzareno.xyz/), a terminal kanban on plain markdown, and [hunk](https://hunk.dev/), a terminal diff viewer (both installed with Bun)
 - **Networking**: SSH, tailscale
 - **Git**: Interactive config for user name/email, helpful aliases
@@ -46,6 +47,7 @@ And you'll be offered to setup:
 - SSH public keys
 - Tailscale
 - Optional editor (Fresh)
+- Optional Dev Container CLI (build a project's devcontainer.json on the host)
 - Optional AI assistants (opencode, claude-code and hermes-agent)
 - Optional opencode-quota (OpenCode usage limits, offered when opencode is installed)
 - Optional tuiboard (terminal kanban on markdown)
@@ -66,6 +68,7 @@ Shippi-server provides:
  - `shippi-refresh`: Reinstall Shippi with initial configs
  - `shippi-ssh`: Add SSH key for remote access
  - `shippi-harden`: One-time security hardening — run `shippi-harden`; it asks for sudo once. Use `--dry-run` first to see the plan. See the security hardening section for further details
+ - `shippi-dev`: Build a project's dev container and open it in Fresh, which attaches its terminal, files and LSP servers to the container. Run it in a project (or pass a path); it writes a starter `.devcontainer/devcontainer.json` if the project has none, `--rebuild` replaces the container, and `--shell` opens a shell in it instead of the editor
 
  - [opencode](https://opencode.ai/): alias `oc`
  - Claude: alias `cc=printf "\033[2J\033[3J\033[H" && claude --permission-mode bypassPermissions`

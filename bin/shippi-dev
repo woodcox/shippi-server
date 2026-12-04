@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# Open a project in its dev container, with Fresh attached to it.
+#
+# Fresh's dev container feature drives the `devcontainer` CLI: it finds the
+# binary on PATH, then points the editor's terminal, filesystem and LSP
+# servers at the container. That leaves three host-side chores, which are the
+# difference between "Fresh can do dev containers" and "a project spins up":
+#
+#   - find the CLI, which the installer keeps under ~/.devcontainers/bin, and
+#     put it on PATH before Fresh starts. Fresh's fallback is only an install
+#     hint: it will not guess a prefix that is not on PATH.
+#   - write a starter .devcontainer/devcontainer.json when the project has
+#     none, because Fresh only offers to attach for that exact file, and
+#     `Create Config` needs a running editor and a keypress.
+#   - build the container before the editor opens, so the attach is a
+#     reconnect rather than a several-minute build inside Fresh's build-log
+#     split, which is easy to mistake for a hang.
+#
+# This is a user-facing command, not an optional installer step: it fails
+# loudly (non-zero) when it cannot do what was asked, unlike the installer
+# modules, which must never abort a Shippi run.
+set -euo pipefail
+
+# Same prefix the installer uses, so a box that installed the CLI normally
+# needs no setting at all.
+DEVCONTAINER_PREFIX="${DEVCONTAINER_PREFIX:-$HOME/.devcontainers}"
+
+usage() {
+  cat <<'EOF'
+Usage: shippi-dev [options] [path]
+
+Build the dev container for a project, then open the project in Fresh, which
+attaches its terminal, filesystem and LSP servers to the container.
+
+The path defaults to the current directory. A project with no
+.devcontainer/devcontainer.json gets a starter one (see --yes).
+
+Options:
+  --rebuild   remove the existing container and build it again
+  --shell     open a shell inside the container instead of Fresh
+  -y, --yes   write a missing dev container config without asking
+  -h, --help  show this help
+EOF
+}
+
+die() {
+  printf 'Error: %s\n' "$*" >&2
+  exit 1
+}
+
+# Print the CLI to run: PATH first, then the Shippi prefix. Checking PATH
+# first keeps a system-wide npm install usable rather than shadowing it.
+resolve_devcontainer() {
+  local found
+
+  if found="$(command -v devcontainer 2>/dev/null)"; then
+    printf '%s\n' "$found"
+    return 0
+  fi
+
+  found="$DEVCONTAINER_PREFIX/bin/devcontainer"
+  [ -x "$found" ] || return 1
+  printf '%s\n' "$found"
+}
+
+# Write the starter config. Refusing to guess is deliberate: silently adding a
+# file to someone's repo is worse than stopping, so the prompt (or --yes) has
+# to be explicit.
+write_config() {
+  local dir="$1" assume_yes="$2" config="$1/.devcontainer/devcontainer.json" name=""
+
+  if [ "$assume_yes" -eq 0 ]; then
+    command -v gum >/dev/null 2>&1 ||
+      die "no .devcontainer/devcontainer.json in $dir and no gum to ask; rerun with --yes to write a starter config"
+    { : </dev/tty; } 2>/dev/null ||
+      die "no .devcontainer/devcontainer.json in $dir and no tty; rerun with --yes to write a starter config"
+    gum confirm "Write a starter .devcontainer/devcontainer.json?" </dev/tty ||
+      die "no dev container config; nothing was started"
+  fi
+
+  # The folder name, not ${localWorkspaceFolderBasename}: the CLI substitutes
+  # that variable, but Fresh reads the raw file for its status line and would
+  # show the literal text. A name with a quote, a backslash or a control
+  # character is left out rather than escaped: the field is cosmetic, and
+  # omitting it keeps the file valid JSON with no escaping step that could
+  # miss a character.
+  case "${dir##*/}" in
+    *[[:cntrl:]\"\\]*) ;;
+    *) name="${dir##*/}" ;;
+  esac
+
+  mkdir -p "$dir/.devcontainer"
+  # JSONC: the CLI and Fresh both accept comments here. The base image is the
+  # multi-arch devcontainers image, so it pulls arm64 on the Pi. postCreate is
+  # the argv form on purpose: the CLI text-substitutes the workspace path and
+  # then runs a string hook through /bin/sh -c, so a folder name with a
+  # backtick or $ would break a string hook instead of being an argument. The
+  # hook fixes git's dubious-ownership check on the bind-mounted workspace,
+  # without which every git command in the container refuses to run.
+  local -a lines=(
+    '// Starter config written by shippi-dev. Edit it for this project:'
+    '// https://containers.dev/implementors/json_reference/'
+    '{'
+  )
+  if [ -n "$name" ]; then
+    lines+=("  \"name\": \"$name\",")
+  fi
+  lines+=(
+    '  "image": "mcr.microsoft.com/devcontainers/base:bookworm",'
+    '  "remoteUser": "vscode",'
+    '  "postCreateCommand": ["git", "config", "--global", "--add", "safe.directory", "${containerWorkspaceFolder}"]'
+    '}'
+  )
+
+  # noclobber: the check in main happened before the prompt, so a file created
+  # while the user was reading it must not be truncated here.
+  if ! (set -o noclobber && printf '%s\n' "${lines[@]}" >"$config") 2>/dev/null; then
+    die "could not write $config (it appeared while waiting, or the write failed); not overwriting it"
+  fi
+  echo "✓ wrote $config"
+}
+
+main() {
+  local rebuild=0 shell_only=0 assume_yes=0 dir=""
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --rebuild) rebuild=1 ;;
+      --shell) shell_only=1 ;;
+      -y | --yes) assume_yes=1 ;;
+      -h | --help)
+        usage
+        return 0
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -*)
+        printf 'Error: unknown option: %s\n\n' "$1" >&2
+        usage >&2
+        return 2
+        ;;
+      *)
+        [ -z "$dir" ] || die "only one project path can be given"
+        dir="$1"
+        ;;
+    esac
+    shift
+  done
+
+  if [ "$#" -gt 0 ]; then
+    [ -z "$dir" ] || die "only one project path can be given"
+    dir="$1"
+    shift
+    [ "$#" -eq 0 ] || die "only one project path can be given"
+  fi
+
+  dir="${dir:-.}"
+  [ -d "$dir" ] || die "not a directory: $dir"
+  # Physical path: the workspace folder is recorded in the container labels
+  # and matched on later runs, so a symlinked spelling would create a second
+  # container for the same project.
+  dir="$(cd "$dir" && pwd -P)"
+
+  command -v docker >/dev/null 2>&1 || die "docker is not installed; run install.sh"
+  docker info >/dev/null 2>&1 ||
+    die "cannot reach the Docker daemon (is it running, and is ${USER:-this user} in the docker group?)"
+
+  local cli
+  cli="$(resolve_devcontainer)" ||
+    die "the devcontainer CLI is not installed; run install.sh and accept 'Install Dev Container CLI (devcontainer)?'"
+
+  # Put the CLI's own directory first for the Fresh process, and only that
+  # one: prepending the Shippi prefix unconditionally would hand Fresh a
+  # different binary than the one that just built the container whenever a
+  # system-wide install won the PATH lookup above.
+  case "$cli" in
+    */*) export PATH="${cli%/*}:$PATH" ;;
+  esac
+
+  local config="$dir/.devcontainer/devcontainer.json" attachable=1
+  if [ ! -f "$config" ]; then
+    if [ -f "$dir/.devcontainer.json" ]; then
+      attachable=0
+      printf 'Note: Fresh only attaches for .devcontainer/devcontainer.json, so it will not offer to attach for %s\n' \
+        "$dir/.devcontainer.json" >&2
+    else
+      write_config "$dir" "$assume_yes"
+    fi
+  fi
+
+  local -a up=("$cli" up --workspace-folder "$dir")
+  [ "$rebuild" -eq 1 ] && up+=(--remove-existing-container)
+
+  echo "==> devcontainer up in $dir"
+  "${up[@]}" || die "devcontainer up failed; fix what the build log above reports and rerun"
+
+  if [ "$shell_only" -eq 1 ]; then
+    # The CLI has no "just open a shell" mode: its cmd positional is required,
+    # and leaving it out execs a literally undefined program. `sh -l` is the
+    # one login shell every base image has.
+    exec "$cli" exec --workspace-folder "$dir" sh -l
+  fi
+
+  if ! command -v fresh >/dev/null 2>&1; then
+    printf 'The container is up, but Fresh is not installed, so there is nothing to attach.\nInstall it with install.sh, or open a shell with:\n  %q exec --workspace-folder %q sh -l\n' \
+      "$cli" "$dir" >&2
+    exit 1
+  fi
+
+  if [ "$attachable" -eq 1 ]; then
+    printf 'Container up. Fresh will offer "Reopen in Container"; if it does not, run Dev Container: Attach (Ctrl+P).\n'
+  else
+    printf 'Container up. Fresh will not attach for .devcontainer.json; move it to .devcontainer/devcontainer.json to get the container inside the editor.\n'
+  fi
+  cd "$dir"
+  exec fresh .
+}
+
+main "$@"

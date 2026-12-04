@@ -229,6 +229,14 @@ github_latest_tag() {
   body="${body#*\"}"
   printf '%s\n' "${body%%\"*}"
 }
+# The module now resolves through install.sh's _latest_release helper; stub it
+# with the same "strip the leading v" behaviour so this suite keeps testing
+# tailcat's own policy rather than re-testing the shared helper.
+_latest_release() {
+  local repo="$1" version
+  version="$(github_latest_tag "$repo")" || return 1
+  printf '%s\n' "${version#v}"
+}
 source "$SOURCE_FILE"
 install_optional_tailcat
 RUNNER

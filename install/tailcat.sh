@@ -87,8 +87,7 @@ install_optional_tailcat() {
       ;;
   esac
 
-  latest="$(github_latest_tag tailscale/tailcat 2>/dev/null)" || latest=""
-  latest="${latest#v}"
+  latest="$(_latest_release tailscale/tailcat tailcat 2>/dev/null)" || latest=""
 
   installed="$(_tailcat_installed_version || true)"
 

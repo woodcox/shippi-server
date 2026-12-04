@@ -221,7 +221,9 @@ check "exit zero"                 '[[ $RC -eq 0 ]]'
 check "wrote the config"          '[[ -f "$P/.devcontainer/devcontainer.json" ]]'
 check "config is valid JSONC"     'grep -v "^[[:space:]]*//" "$P/.devcontainer/devcontainer.json" | jq -e . >/dev/null'
 check "uses a multi-arch image"   'grep -q "mcr.microsoft.com/devcontainers/base" "$P/.devcontainer/devcontainer.json"'
+check "post-create is argv form"  'grep -q "\"postCreateCommand\": \\[" "$P/.devcontainer/devcontainer.json"'
 check "keeps the container string literal" 'grep -qF "\${containerWorkspaceFolder}" "$P/.devcontainer/devcontainer.json"'
+check "names the project"         'grep -q "\"name\": \"$(basename "$P")\"" "$P/.devcontainer/devcontainer.json"'
 check "reports the write"         'grep -q "wrote .*devcontainer.json" <<<"$OUT"'
 check "built the container"       'grep -q "^devcontainer up --workspace-folder $P$" "$LOG"'
 
@@ -241,6 +243,15 @@ check "still valid JSONC"      'grep -v "^[[:space:]]*//" "$P/.devcontainer/devc
 printf '%s\n' 't5c odd "quote"' >"$SANDBOX/expected-name"
 jq -r .name <(grep -v "^[[:space:]]*//" "$P/.devcontainer/devcontainer.json") >"$SANDBOX/got-name"
 check "name round-trips"       'diff -q "$SANDBOX/expected-name" "$SANDBOX/got-name" >/dev/null'
+
+echo "=== T5d: a control character in the name is left out, not written raw ==="
+H="$(new_home t5d)"
+P="$(new_project $'t5d bad\x01name')"
+run "$H" --yes "$P"
+check "exit zero"              '[[ $RC -eq 0 ]]'
+check "still valid JSONC"      'grep -v "^[[:space:]]*//" "$P/.devcontainer/devcontainer.json" | jq -e . >/dev/null'
+check "no name key"            '! grep -q "\"name\":" "$P/.devcontainer/devcontainer.json"'
+check "no raw control byte"    '! grep -qP "[\x00-\x08\x0b-\x1f]" "$P/.devcontainer/devcontainer.json" 2>/dev/null'
 
 echo "=== T6: existing config, no --yes, no gum -> starts without asking ==="
 H="$(new_home t6)"
@@ -297,7 +308,7 @@ run "$H" "$P"
 mv "$BIN/fresh.off" "$BIN/fresh"
 check "exit non-zero"              '[[ $RC -eq 1 ]]'
 check "says Fresh is missing"      'grep -q "Fresh is not installed" <<<"$OUT"'
-check "offers a shell"             'grep -q "exec --workspace-folder" <<<"$OUT"'
+check "offers a shell"             'grep -q "exec --workspace-folder .* sh -l" <<<"$OUT"'
 check "the container was built"    'grep -q "^devcontainer up " "$LOG"'
 
 echo "=== T11: a failed build stops before the editor opens ==="

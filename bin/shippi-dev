@@ -79,7 +79,7 @@ json_escape() {
 # file to someone's repo is worse than stopping, so the prompt (or --yes) has
 # to be explicit.
 write_config() {
-  local dir="$1" assume_yes="$2" config="$1/.devcontainer/devcontainer.json" name
+  local dir="$1" assume_yes="$2" config="$1/.devcontainer/devcontainer.json" name=""
 
   if [ "$assume_yes" -eq 0 ]; then
     command -v gum >/dev/null 2>&1 ||
@@ -92,25 +92,42 @@ write_config() {
 
   # The folder name, not ${localWorkspaceFolderBasename}: the CLI substitutes
   # that variable, but Fresh reads the raw file for its status line and would
-  # show the literal text.
-  name="$(json_escape "${dir##*/}")"
-  [ -n "$name" ] || name="dev container"
+  # show the literal text. A name holding a control character is left out
+  # instead of escaped: the field is cosmetic, and omitting it keeps the file
+  # valid JSON instead of relying on escaping every C0 code point.
+  case "${dir##*/}" in
+    *[[:cntrl:]]*) ;;
+    *) name="$(json_escape "${dir##*/}")" ;;
+  esac
 
   mkdir -p "$dir/.devcontainer"
   # JSONC: the CLI and Fresh both accept comments here. The base image is the
-  # multi-arch devcontainers image, so it pulls arm64 on the Pi, and the
-  # post-create step fixes git's dubious-ownership check for the bind-mounted
-  # workspace, which otherwise makes every git command in the container refuse
-  # to run.
-  printf '%s\n' \
-    '// Starter config written by shippi-dev. Edit it for this project:' \
-    '// https://containers.dev/implementors/json_reference/' \
-    '{' \
-    "  \"name\": \"$name\"," \
-    '  "image": "mcr.microsoft.com/devcontainers/base:bookworm",' \
-    '  "remoteUser": "vscode",' \
-    '  "postCreateCommand": "git config --global --add safe.directory \"${containerWorkspaceFolder}\""' \
-    '}' >"$config"
+  # multi-arch devcontainers image, so it pulls arm64 on the Pi. postCreate is
+  # the argv form on purpose: the CLI text-substitutes the workspace path and
+  # then runs a string hook through /bin/sh -c, so a folder name with a
+  # backtick or $ would break a string hook instead of being an argument. The
+  # hook fixes git's dubious-ownership check on the bind-mounted workspace,
+  # without which every git command in the container refuses to run.
+  local -a lines=(
+    '// Starter config written by shippi-dev. Edit it for this project:'
+    '// https://containers.dev/implementors/json_reference/'
+    '{'
+  )
+  if [ -n "$name" ]; then
+    lines+=("  \"name\": \"$name\",")
+  fi
+  lines+=(
+    '  "image": "mcr.microsoft.com/devcontainers/base:bookworm",'
+    '  "remoteUser": "vscode",'
+    '  "postCreateCommand": ["git", "config", "--global", "--add", "safe.directory", "${containerWorkspaceFolder}"]'
+    '}'
+  )
+
+  # noclobber: the check in main happened before the prompt, so a file created
+  # while the user was reading it must not be truncated here.
+  if ! (set -o noclobber && printf '%s\n' "${lines[@]}" >"$config") 2>/dev/null; then
+    die "could not write $config (it appeared while waiting, or the write failed); not overwriting it"
+  fi
   echo "✓ wrote $config"
 }
 
@@ -198,7 +215,7 @@ main() {
   fi
 
   if ! command -v fresh >/dev/null 2>&1; then
-    printf 'The container is up, but Fresh is not installed, so there is nothing to attach.\nInstall it with install.sh, or open a shell with:\n  %q exec --workspace-folder %q\n' \
+    printf 'The container is up, but Fresh is not installed, so there is nothing to attach.\nInstall it with install.sh, or open a shell with:\n  %q exec --workspace-folder %q sh -l\n' \
       "$cli" "$dir" >&2
     exit 1
   fi

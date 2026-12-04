@@ -49,11 +49,16 @@ fi
 exit 0
 FAKE
 
-# devcontainer: records every call. `up` fails with FAKE_UP_RESULT, `exec`
-# prints a marker so the test can prove the shell path was taken.
+# devcontainer: records every call as a joined line for simple matches, and
+# each argument on its own line beside it so a test can prove that a path
+# stayed one argument. `up` fails with FAKE_UP_RESULT, `exec` prints a marker.
 cat >"$BIN/devcontainer" <<'FAKE'
 #!/bin/bash
 printf 'devcontainer %s\n' "$*" >>"${FAKE_LOG:?}"
+{
+  printf 'INVOCATION %s\n' "$1"
+  for arg in "$@"; do printf 'ARG %s\n' "$arg"; done
+} >>"${FAKE_LOG:?}.argv"
 case "$1" in
   up)
     if [ "${FAKE_UP_RESULT:-0}" != "0" ]; then
@@ -234,15 +239,13 @@ check "exit zero"                 '[[ $RC -eq 0 ]]'
 check "config left alone"         'grep -q "// edited" "$P/.devcontainer/devcontainer.json"'
 check "no second write"           '! grep -q "wrote .*devcontainer.json" <<<"$OUT"'
 
-echo "=== T5c: a directory name with a quote still yields valid JSON ==="
+echo "=== T5c: a name with a quote is left out of the config, not escaped ==="
 H="$(new_home t5c)"
 P="$(new_project 't5c odd "quote"')"
 run "$H" --yes "$P"
 check "exit zero"              '[[ $RC -eq 0 ]]'
 check "still valid JSONC"      'grep -v "^[[:space:]]*//" "$P/.devcontainer/devcontainer.json" | jq -e . >/dev/null'
-printf '%s\n' 't5c odd "quote"' >"$SANDBOX/expected-name"
-jq -r .name <(grep -v "^[[:space:]]*//" "$P/.devcontainer/devcontainer.json") >"$SANDBOX/got-name"
-check "name round-trips"       'diff -q "$SANDBOX/expected-name" "$SANDBOX/got-name" >/dev/null'
+check "no name key"            '! grep -q "\"name\":" "$P/.devcontainer/devcontainer.json"'
 
 echo "=== T5d: a control character in the name is left out, not written raw ==="
 H="$(new_home t5d)"
@@ -329,7 +332,8 @@ H="$(new_home t12)"
 P="$(new_project "t12 with spaces" devcontainer)"
 run "$H" "$P"
 check "exit zero"                  '[[ $RC -eq 0 ]]'
-check "build got the quoted path"  'grep -q "^devcontainer up --workspace-folder $P$" "$LOG"'
+check "path stayed one argument"   'grep -qxF "ARG $P" "$LOG.argv"'
+check "no split arguments"         '[[ $(grep -c "^ARG " "$LOG.argv") -eq 3 ]]'
 check "editor got the quoted path" 'grep -q "^fresh cwd=$P " "$LOG"'
 
 echo "=== T13: single-file .devcontainer.json -> CLI runs, Fresh is warned ==="

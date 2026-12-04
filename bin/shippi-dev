@@ -63,18 +63,6 @@ resolve_devcontainer() {
   printf '%s\n' "$found"
 }
 
-# Make a string safe inside a JSON string literal, so a project directory
-# named with a quote or backslash still produces a config that parses.
-json_escape() {
-  local s="$1"
-  s="${s//\\/\\\\}"
-  s="${s//\"/\\\"}"
-  s="${s//$'\n'/\\n}"
-  s="${s//$'\r'/\\r}"
-  s="${s//$'\t'/\\t}"
-  printf '%s' "$s"
-}
-
 # Write the starter config. Refusing to guess is deliberate: silently adding a
 # file to someone's repo is worse than stopping, so the prompt (or --yes) has
 # to be explicit.
@@ -92,12 +80,13 @@ write_config() {
 
   # The folder name, not ${localWorkspaceFolderBasename}: the CLI substitutes
   # that variable, but Fresh reads the raw file for its status line and would
-  # show the literal text. A name holding a control character is left out
-  # instead of escaped: the field is cosmetic, and omitting it keeps the file
-  # valid JSON instead of relying on escaping every C0 code point.
+  # show the literal text. A name with a quote, a backslash or a control
+  # character is left out rather than escaped: the field is cosmetic, and
+  # omitting it keeps the file valid JSON with no escaping step that could
+  # miss a character.
   case "${dir##*/}" in
-    *[[:cntrl:]]*) ;;
-    *) name="$(json_escape "${dir##*/}")" ;;
+    *[[:cntrl:]\"\\]*) ;;
+    *) name="${dir##*/}" ;;
   esac
 
   mkdir -p "$dir/.devcontainer"

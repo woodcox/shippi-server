@@ -26,6 +26,9 @@ install_packages() {
     # file manager starts but previews nothing. 7zip gives it archive preview
     # and extraction, the job nnn's nuke plugin used to do.
     file 7zip
+    # bin/shippi-backup's $HOME mirror is an rsync transfer, so a minimal
+    # Debian box would otherwise get a backup tool that cannot back up.
+    rsync
   )
 
   section "Updating system packages..."

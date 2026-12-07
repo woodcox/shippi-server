@@ -28,6 +28,10 @@ PROG="$(basename -- "$0")"
 # `git status` can refresh the index as an optional write. The backup must not
 # write outside <dest>/shippi-backup/, so ask git to skip optional locks.
 export GIT_OPTIONAL_LOCKS=0
+# An inherited GIT_DIR overrides `git -C`, so bundle, verify or rev-parse would
+# read the wrong repository; drop every git location override for this shell.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
+  GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
 
 MODE="backup"
 DEST="${SHIPPI_BACKUP_DEST:-}"
@@ -268,6 +272,19 @@ free_bytes() {
   printf '%s\n' "$out"
 }
 
+# The filesystem name of an existing path. findmnt resolves the mount that
+# backs a subdirectory; stat -f is the fallback on systems without findmnt.
+# An empty result means "unknown", which callers treat as allowed.
+filesystem_type() {
+  local path="$1" fstype=""
+  if command -v findmnt >/dev/null 2>&1; then
+    fstype="$(findmnt -no FSTYPE --target "$path" 2>/dev/null)" || fstype=""
+  else
+    fstype="$(stat -f -c %T -- "$path" 2>/dev/null)" || fstype=""
+  fi
+  printf '%s\n' "$fstype"
+}
+
 # rsync filter patterns treat `* ? [ ]` as glob syntax (and `\` escapes them),
 # so a path written verbatim into an exclude file can match the wrong directory.
 # Escape those characters before the path is written.
@@ -311,7 +328,7 @@ list_candidates() {
   while read -r dev mnt fstype rest; do
     mnt="$(decode_mount_field "$mnt")"
     case "$fstype" in
-      ext4|ext2|ext3|vfat|exfat|ntfs|ntfs3|xfs|btrfs|f2fs) ;;
+      ext4|ext2|ext3|ntfs|ntfs3|xfs|btrfs|f2fs) ;;
       *) continue ;;
     esac
     case "$mnt" in
@@ -385,7 +402,7 @@ choose_destination() {
 }
 
 validate_destination() {
-  local dest="$1" anchor dest_dev root_dev
+  local dest="$1" anchor dest_dev root_dev fstype
 
   [[ -n $dest ]] || {
     err "no destination given"
@@ -423,6 +440,16 @@ validate_destination() {
   fi
 
   anchor="$(nearest_existing "$DEST_ABS")"
+  # vfat/exFAT cannot store symlinks, and a $HOME almost always contains some
+  # (toolchain and config links). The home copy would fail only after hours, so
+  # refuse these before anything is written. Unknown filesystems are allowed.
+  fstype="$(filesystem_type "$anchor")"
+  case "$fstype" in
+    vfat|exfat)
+      err "refusing destination $DEST_ABS: filesystem $fstype cannot store symlinks"
+      return 1
+      ;;
+  esac
   dest_dev="$(stat -c %d -- "$anchor" 2>/dev/null)" || {
     err "cannot stat destination anchor $anchor"
     return 1
@@ -679,8 +706,10 @@ docker_component() {
     short="${short:0:12}"
     while IFS= read -r ref; do
       [[ -n $ref ]] || continue
+      # A digest-only pull lists as repo:<none>; `docker save repo:<none>` is
+      # rejected, so skip any tag that is <none> in either position.
       case "$ref" in
-        '<none>:<none>'|'<none>:'*) continue ;;
+        '<none>:<none>'|'<none>:'*|*':<none>') continue ;;
       esac
       tags+=("$ref")
     done <<<"${refs[$id]}"
@@ -1195,7 +1224,7 @@ print_plan() {
 }
 
 run_backup() {
-  local ts host_raw d
+  local ts host_raw d backup_root_real host_dir_real
 
   BACKUP_ROOT="$DEST_ABS/shippi-backup"
   host_raw="$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || printf 'unknown-host')"
@@ -1203,6 +1232,34 @@ run_backup() {
   HOST_NAME="${HOST_DISPLAY//[^A-Za-z0-9._-]/_}"
   [[ -n $HOST_NAME ]] || HOST_NAME="unknown-host"
   HOST_DIR="$BACKUP_ROOT/$HOST_NAME"
+
+  # A symlink under the destination can redirect the whole backup elsewhere
+  # (for example <dest>/shippi-backup -> $HOME/backups, which rsync would then
+  # copy into itself as the snapshot grows). DEST_ABS is already resolved, so
+  # every existing component below it must still resolve inside it. Missing
+  # components are fine: realpath -m resolves only the ones that exist.
+  backup_root_real="$(realpath -m -- "$BACKUP_ROOT")" || {
+    err "could not resolve $BACKUP_ROOT"
+    exit 2
+  }
+  case "$backup_root_real" in
+    "$DEST_ABS"|"$DEST_ABS"/*) ;;
+    *)
+      err "$BACKUP_ROOT resolves to $backup_root_real, outside $DEST_ABS"
+      exit 2
+      ;;
+  esac
+  host_dir_real="$(realpath -m -- "$HOST_DIR")" || {
+    err "could not resolve $HOST_DIR"
+    exit 2
+  }
+  case "$host_dir_real" in
+    "$DEST_ABS"|"$DEST_ABS"/*) ;;
+    *)
+      err "$HOST_DIR resolves to $host_dir_real, outside $DEST_ABS"
+      exit 2
+      ;;
+  esac
 
   ts="$(date "+$SNAP_TS_FORMAT")"
   SNAP_NAME="${LABEL:+$LABEL-}$ts"
@@ -1239,7 +1296,10 @@ run_backup() {
     err "could not create $HOST_DIR"
     exit 2
   fi
-  if ! mkdir -- "$SNAP_DIR" 2>/dev/null; then
+  # A snapshot can hold a private repo bundle or a 0600 home file; without an
+  # explicit mode the umask (often 022) would make those world-readable on a
+  # drive other users can traverse. Leave the caller's umask alone.
+  if ! mkdir -m 700 -- "$SNAP_DIR" 2>/dev/null; then
     err "could not create $SNAP_DIR"
     exit 2
   fi
@@ -1351,6 +1411,16 @@ main() {
   esac
 
   if [[ -z $DEST ]]; then
+    # --yes means "never prompt", so a missing destination is an error rather
+    # than a reason to open an interactive picker, even on a TTY.
+    if (( ASSUME_YES )); then
+      err "--dest is required with --yes"
+      {
+        printf '%s\n' "candidate drives:"
+        list_candidates
+      } >&2
+      exit 2
+    fi
     if [[ ! -t 0 ]]; then
       err "no destination given (use --dest or SHIPPI_BACKUP_DEST)"
       {

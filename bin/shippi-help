@@ -261,7 +261,7 @@ page_functions() {
 
   section "Drives"
   cmd "iso2sd <iso> [device]"        "Write an ISO to an SD card / USB drive"
-  cmd "format-drive <device> <name>" "Wipe and format a whole drive as exFAT"
+  cmd "format-drive <device> <name>" "Wipe and format a whole drive as exFAT (not a shippi-backup target; use ext4)"
 
   section "Files"
   cmd "sff <destination>"            "Pick a file with fzf and scp it away"

@@ -152,8 +152,9 @@ no other snapshot still references.
 
 Snapshots are never overwritten. Two runs in the same second would collide, so
 the second refuses and writes nothing. `--prune N` keeps the N newest snapshots
-for this host and deletes older ones; `latest` always points at the newest. A
-run with any `FAILED` component does not prune at all: the older snapshots may
+for this host and deletes older ones. `latest` points at the newest snapshot
+that completed; a run with a `FAILED` component leaves it on the previous clean
+snapshot. Such a run does not prune at all either: the older snapshots may
 still be the only complete copy, and deleting them next to a partial one is how
 a backup becomes data loss.
 Directories without the `.shippi-snapshot` marker are never deleted, even if
@@ -166,7 +167,8 @@ never pruned away.
   an interactive run picks from the mounted filesystems; with no TTY it prints
   the candidates and exits `2`.
 - `--list` - print the candidate drives as `path<TAB>fstype<TAB>free bytes` and
-  exit, so a script can choose one.
+  exit, so a script can choose one. vfat and exFAT mounts are not listed; they
+  cannot hold the symlinks a `$HOME` mirror needs.
 - `--label NAME` - prefix the snapshot directory name.
 - `--prune N` (or `SHIPPI_BACKUP_KEEP`) - keep the N newest snapshots for this
   host. `0`, the default, never deletes anything.
@@ -190,6 +192,10 @@ never pruned away.
 - `/`, `/boot*`, `/proc`, `/sys` and any ancestor of `$HOME` are refused. A
   destination inside `$HOME` is allowed with a warning and excluded from the
   home snapshot.
+- vfat and exFAT destinations are refused by name: they cannot store symlinks,
+  and a `$HOME` almost always has some, so the home copy would otherwise fail
+  only after hours of copying. `format-drive` still creates exFAT, so format a
+  backup drive ext4 (or point `--dest` at an ext4/ntfs/xfs drive).
 - Fewer than 1 GiB free is refused. If free space is below the estimated
   source size, the run asks first, or requires `--yes` when there is no
   terminal. The estimate counts `$HOME` only: Docker image archives and git
@@ -303,19 +309,25 @@ with `rsync`, `gzip`, `docker` and `git`.
 
    Do this before starting the container that uses the volume.
 
-5. **Restore git repositories.** Each bundle is a full-history clone source:
+5. **Restore git repositories.** Step 2 already restored `$HOME`, including
+   every repository working tree that was there, so the bundle is normally only
+   needed for a repository that was *not* restored from `home/` (for example,
+   restoring into a fresh account). Clone it into a new directory:
 
    ```bash
    cd "$HOME/work"
-   git clone /media/user/USB/shippi-backup/box/<ts>/repos/work/myrepo.bundle myrepo
-   cd myrepo
+   git clone /media/user/USB/shippi-backup/box/<ts>/repos/work/myrepo.bundle \
+     myrepo-from-backup
+   cd myrepo-from-backup
    git remote set-url origin <the real remote>
    ```
 
-   The bundle contains commits only. Any uncommitted work was captured in
-   `home/`, not in the bundle; copy it back from the restored home tree if
-   needed. `repos.txt` lists each repository's path, branch, HEAD and
-   uncommitted-change count so you know what to look for.
+   Do not delete a restored repository directory to clone over it: it may hold
+   uncommitted work that exists only in `home/`, and cloning fails on a
+   non-empty directory. The bundle contains commits only; copy any uncommitted
+   work back from the restored home tree if needed. `repos.txt` lists each
+   repository's path, branch, HEAD and uncommitted-change count so you know what
+   to look for.
 
 6. **Rebuild the system.** The files under `system/` are a record, not an
    installer. Use `install.sh` on the fresh box, then restore home, images and
@@ -334,9 +346,9 @@ with `rsync`, `gzip`, `docker` and `git`.
 They are good tools, but they bring their own repository format, retention
 model and restore commands, and this project already had rsync, git and
 Docker. A plain directory of snapshots is inspectable with `ls`, `cp` and
-`rsync`, works on any filesystem the drive already has, and does not add a
-dependency to the box. Hardlinks are what make later runs cheap: a filesystem
-without hardlink support (some exFAT or NTFS mounts) cannot use that path, so
-budget for a full copy per snapshot there. The cost of the plain layout is that
-there is no deduplication across renamed files and no encryption; both are
-called out above rather than hidden.
+`rsync`, works on the filesystems the tool accepts, and does not add a
+dependency to the box. vfat/exFAT destinations are refused because they cannot
+store symlinks. Hardlinks are what make later runs cheap; the NTFS caveat still
+applies: a mount that cannot create hardlinks falls back to a full copy per
+snapshot. The cost of the plain layout is that there is no deduplication across
+renamed files and no encryption; both are called out above rather than hidden.

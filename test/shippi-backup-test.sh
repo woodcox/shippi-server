@@ -10,6 +10,13 @@
 set -uo pipefail
 umask 022
 
+# Changing HOME does not isolate git's location variables: an inherited
+# GIT_DIR overrides `git -C`, so fixture commits could land in the developer's
+# own repository. Drop them before any fixture exists and again in the helpers
+# that run git or the script under test.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
+  GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
+
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="$TEST_DIR/bin/shippi-backup"
 PASS=0
@@ -48,17 +55,23 @@ t() {
 }
 
 # run_backup keeps the real environment out of the run: no destination or keep
-# value leaks in from the developer's shell.
+# value leaks in from the developer's shell, and no git location override can
+# redirect the repositories the script bundles.
 run_backup() {
-  env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
+    -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX \
+    -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
     HOME="$TEST_HOME" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
     bash "$SCRIPT" "$@" </dev/null
 }
 
-# Fixture git commands also run with the throwaway HOME, so neither the script
-# nor the setup reads or writes the developer's real git config.
+# Fixture git commands also run with the throwaway HOME and without inherited
+# repository overrides, so neither the script nor the setup reads or writes the
+# developer's real git config or repository.
 test_git() {
-  HOME="$TEST_HOME" git "$@"
+  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
+    -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX \
+    HOME="$TEST_HOME" git "$@"
 }
 
 host_dir() {
@@ -108,11 +121,13 @@ case "${1:-}" in
     ;;
   image)
     if [[ ${2:-} == ls ]]; then
-      # Every tag of the image plus one dangling-only image. The dangling one
-      # must be skipped rather than saved as "<none>_<none>".
+      # Every tag of the image, a digest-only ref for the same image (which
+      # lists as repo:<none>), and one dangling-only image. Both <none> forms
+      # must be skipped rather than handed to `docker save`.
       for t in "${TAGS[@]}"; do
         printf 'sha256:%s\t%s\n' "$IMAGE_ID" "$t"
       done
+      printf 'sha256:%s\tfakeimage:<none>\n' "$IMAGE_ID"
       printf 'sha256:2222222222222222222222222222222222222222222222222222222222222222\t<none>:<none>\n'
       exit 0
     fi
@@ -1230,6 +1245,123 @@ SHIM
 
 # ---------------------------------------------------------------------------
 
+test_snapshot_directory_is_private() {
+  local d="$ROOT/modest" out rc s mode
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  [[ -n $s ]] || {
+    printf '        no snapshot directory was created\n'
+    return 1
+  }
+  mode="$(stat -c %a "$s")"
+  [[ $mode == 700 ]] || {
+    printf '        snapshot directory mode is %s, expected 700\n' "$mode"
+    return 1
+  }
+}
+
+test_digest_only_image_ref_is_skipped() {
+  local d="$ROOT/digestdest" out rc s archive
+  printf 'fakeimage:latest\n' >"$FAKE_BIN/tags"
+  out="$(run_backup --dest "$d" --allow-unmounted --yes 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        backup with a digest-only image ref exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  grep -q '^  docker: ok$' "$s/MANIFEST.txt" || {
+    printf '        docker component did not complete\n'
+    return 1
+  }
+  archive="$(find "$s/docker/images" -name '*.tar.gz' | head -n 1)"
+  [[ -n $archive && -s $archive ]] || {
+    printf '        no image archive was kept\n'
+    return 1
+  }
+  gzip -dc "$archive" 2>/dev/null | tar -xO ./manifest.json 2>/dev/null |
+    grep -q '"RepoTags":\["fakeimage:latest"\]' || {
+    printf '        the archived tag set contains something other than the real tag\n'
+    return 1
+  }
+  [[ "$(tail -n 1 "$FAKE_BIN/save.log")" == 'save fakeimage:latest' ]] || {
+    printf '        docker save did not receive exactly the real tag: %s\n' \
+      "$(tail -n 1 "$FAKE_BIN/save.log")"
+    return 1
+  }
+  if grep -q '<none>' "$FAKE_BIN/save.log"; then
+    printf '        docker save was called with a <none> ref\n'
+    return 1
+  fi
+}
+
+test_inherited_git_dir_does_not_redirect_bundles() {
+  local d="$ROOT/gitdirdest" decoy="$ROOT/decoy-repo" out rc s head
+  mkdir -p "$decoy"
+  test_git -C "$decoy" init -q
+  test_git -C "$decoy" config user.email decoy@example.com
+  test_git -C "$decoy" config user.name Decoy
+  printf 'decoy\n' >"$decoy/README.md"
+  test_git -C "$decoy" add README.md
+  test_git -C "$decoy" commit -qm 'decoy commit'
+  head="$(test_git -C "$TEST_HOME/work/repo" log -1 --format='%H %s')"
+
+  # Deliberately set GIT_DIR to the decoy: before the script clears it, `git -C`
+  # would ignore the fixture repo and bundle the decoy instead.
+  out="$(env -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
+    -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX \
+    -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$TEST_HOME" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    GIT_DIR="$decoy/.git" bash "$SCRIPT" --dest "$d" --allow-unmounted --yes \
+    </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        backup with GIT_DIR set exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  grep -qF "  head: $head" "$s/repos/repos.txt" || {
+    printf '        repos.txt does not record the real fixture HEAD:\n%s\n' \
+      "$(cat "$s/repos/repos.txt")"
+    return 1
+  }
+  [[ -s "$s/repos/work/repo.bundle" ]] || {
+    printf '        the real fixture bundle is missing\n'
+    return 1
+  }
+}
+
+test_yes_without_dest_does_not_prompt() {
+  local out rc
+  if ! command -v script >/dev/null 2>&1; then
+    printf '        skip: script(1) is not available for a pseudo-tty\n'
+    return 0
+  fi
+  # --yes promises "never prompt"; a missing destination must not open gum just
+  # because stdin is a TTY. script(1) gives the child a pseudo-tty.
+  out="$(script -qec "env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR \
+    -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    -u GIT_PREFIX -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME='$TEST_HOME' PATH='$FAKE_BIN:$PATH' TMPDIR='$ROOT/tmp' \
+    bash '$SCRIPT' --yes" /dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 2 ]] || {
+    printf '        --yes without --dest on a tty exited %s, expected 2:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *"--dest is required with --yes"* ]] || {
+    printf '        --yes without --dest did not explain the required flag:\n%s\n' "$out"
+    return 1
+  }
+  [[ $out != *"Choose a backup drive"* && $out != *"gum"* ]] || {
+    printf '        --yes without --dest tried to prompt:\n%s\n' "$out"
+    return 1
+  }
+}
+
+# ---------------------------------------------------------------------------
+
 setup_fixture
 
 printf '\nargument handling\n'
@@ -1271,6 +1403,12 @@ t 'a failed system probe is reported'              test_system_probe_failure_is_
 t '--verify accepts a relative path'               test_verify_accepts_a_relative_path
 t 'sourcing the script is safe'                    test_sourcing_helpers_is_safe
 t 'the archive check survives a long listing'      test_archive_check_survives_a_long_listing
+
+printf '\nbackup safety\n'
+t 'snapshot directories are mode 0700'               test_snapshot_directory_is_private
+t 'a digest-only image ref is skipped'               test_digest_only_image_ref_is_skipped
+t 'an inherited GIT_DIR does not change the repo'    test_inherited_git_dir_does_not_redirect_bundles
+t '--yes without --dest exits 2 without prompting'   test_yes_without_dest_does_not_prompt
 
 printf '\n%s passed, %s failed\n\n' "$PASS" "$FAIL"
 [[ $FAIL -eq 0 ]] || exit 1

@@ -1340,12 +1340,17 @@ test_yes_without_dest_does_not_prompt() {
     return 0
   fi
   # --yes promises "never prompt"; a missing destination must not open gum just
-  # because stdin is a TTY. script(1) gives the child a pseudo-tty.
-  out="$(script -qec "env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR \
-    -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
-    -u GIT_PREFIX -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
-    HOME='$TEST_HOME' PATH='$FAKE_BIN:$PATH' TMPDIR='$ROOT/tmp' \
-    bash '$SCRIPT' --yes" /dev/null 2>&1)"; rc=$?
+  # because stdin is a TTY. script(1) gives the child a pseudo-tty. Each argv
+  # word is quoted for the shell script(1) re-parses, so a checkout path or
+  # TMPDIR containing an apostrophe cannot break the command line.
+  local -a cmd=(
+    env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE
+    -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_PREFIX
+    -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP
+    HOME="$TEST_HOME" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp"
+    bash "$SCRIPT" --yes
+  )
+  out="$(script -qec "$(printf '%q ' "${cmd[@]}")" /dev/null 2>&1)"; rc=$?
   [[ $rc -eq 2 ]] || {
     printf '        --yes without --dest on a tty exited %s, expected 2:\n%s\n' "$rc" "$out"
     return 1

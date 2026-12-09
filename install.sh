@@ -244,6 +244,10 @@ run_installation() {
   install_docker
   configure_docker_access
 
+  # n8n cannot live in the earlier optional-tools block: docker is installed
+  # and the daemon is reachable only after this point.
+  install_optional_n8n
+
   # Expose Docker memory metrics on Raspberry Pi (edits /boot/firmware/cmdline.txt)
   configure_memory_cgroup
 
@@ -288,5 +292,6 @@ source "$INSTALLER_DIR/install/runtime.sh"
 source "$INSTALLER_DIR/install/config.sh"
 source "$INSTALLER_DIR/install/gh-binary.sh"
 source "$INSTALLER_DIR/install/ai-tools.sh"
+source "$INSTALLER_DIR/install/n8n.sh"
 
 run_installation

@@ -141,7 +141,7 @@ _n8n_env_file() {
 install_optional_n8n() {
   section "Optional n8n..."
 
-  local tailnet_ip port key compose_tmp env_tmp ready attempt repair
+  local tailnet_ip port port_canon key compose_tmp env_tmp ready attempt repair preserved
 
   # Every guard below skips with one clear line and returns 0. An optional web
   # service must never be able to abort a working host's install.
@@ -164,9 +164,18 @@ install_optional_n8n() {
     echo "Skipping n8n (SHIPPI_N8N_PORT must be an unprivileged port number, got '$N8N_HOST_PORT')."
     return 0
   fi
-  # Bash reads a leading zero as octal, so 01024 would compare as 532 and 01099
-  # would die on "value too great for base". Normalise once, in base 10.
-  port=$((10#$N8N_HOST_PORT))
+  # Strip leading zeros into a canonical string first. Bash wraps an integer
+  # that overflows rather than failing, so a huge value would reach the range
+  # check as a different (valid) port; rejecting on length avoids that. An
+  # all-zero value becomes empty here. Bash reads a leading zero as octal, so
+  # 01024 would compare as 532 and 01099 would die on "value too great for
+  # base"; the canonical string is converted once, in base 10.
+  port_canon="${N8N_HOST_PORT#"${N8N_HOST_PORT%%[!0]*}"}"
+  if [ -z "$port_canon" ] || [ "${#port_canon}" -gt 5 ]; then
+    echo "Skipping n8n (SHIPPI_N8N_PORT must be an unprivileged port number, got '$N8N_HOST_PORT')."
+    return 0
+  fi
+  port=$((10#$port_canon))
   if (( port < 1024 || port > 65535 )); then
     echo "Skipping n8n (SHIPPI_N8N_PORT must be an unprivileged port number, got '$N8N_HOST_PORT')."
     return 0
@@ -222,6 +231,12 @@ install_optional_n8n() {
   if [ -e "$N8N_STACK_DIR/compose.yaml" ]; then
     repair=1
     echo "n8n stack at $N8N_STACK_DIR is missing .env; repairing"
+    # The preserved file is the source of truth for what is actually published,
+    # so .env and the health check must use its port, not the requested default.
+    preserved="$(sed -n 's|.*127\.0\.0\.1:\([0-9]\+\):5678.*|\1|p' "$N8N_STACK_DIR/compose.yaml" | head -n 1)"
+    if [ -n "$preserved" ]; then
+      port="$preserved"
+    fi
   fi
 
   # Write .env before compose.yaml. If a later write fails, the next run can
@@ -231,6 +246,15 @@ install_optional_n8n() {
   # The key is what decrypts credentials already in the data volume, so an
   # existing .env is never rewritten even if only compose.yaml went missing.
   if [ ! -e "$N8N_STACK_DIR/.env" ]; then
+    # The key is bound to the settings saved in the data volume: n8n refuses to
+    # start when the environment key differs from the one its settings were
+    # created with. A missing .env plus an existing volume means the original
+    # key is gone, and a freshly generated one cannot decrypt that volume, so
+    # stop instead of writing an unrecoverable stack.
+    if docker volume inspect "${N8N_PROJECT}_n8n-data" >/dev/null 2>&1; then
+      echo "Error: $N8N_STACK_DIR/.env is missing but the data volume ${N8N_PROJECT}_n8n-data exists; a new key cannot decrypt it. Restore .env from backup before re-running the installer." >&2
+      return 0
+    fi
     if ! command -v openssl >/dev/null 2>&1; then
       echo "Error: openssl not found; cannot generate the n8n encryption key" >&2
       return 0

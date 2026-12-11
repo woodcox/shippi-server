@@ -288,7 +288,35 @@ run t13 FAKE_TAILNET_IP=100.64.0.10 FAKE_GUM_ANSWER=0 SHIPPI_N8N_PORT=56:78
 check "an invalid port is rejected before any prompt or write" \
   '[[ ! -e "$STACK/compose.yaml" && ! -e "$STACK/.env" ]] && [[ ! -s "$GUM_LOG" ]]'
 
-echo "=== T14: wiring ==="
+echo "=== T14: octal port ==="
+run t14 FAKE_TAILNET_IP=100.64.0.10 FAKE_GUM_ANSWER=0 SHIPPI_N8N_PORT=01024
+check "a leading-zero port is read as decimal 1024, not octal 532" \
+  '[[ -f "$STACK/compose.yaml" ]] && grep -Fq "127.0.0.1:1024:5678" "$STACK/compose.yaml" && [[ $(grep -Fc ":532:" "$STACK/compose.yaml") -eq 0 ]]'
+
+echo "=== T15: octal-ish port does not crash ==="
+run t15 FAKE_TAILNET_IP=100.64.0.10 FAKE_GUM_ANSWER=0 SHIPPI_N8N_PORT=01099
+check "01099 is written as 1099 instead of dying on base-8 arithmetic" \
+  '[[ -f "$STACK/compose.yaml" ]] && grep -Fq "127.0.0.1:1099:5678" "$STACK/compose.yaml"'
+
+echo "=== T16: out-of-range port ==="
+run t16 FAKE_TAILNET_IP=100.64.0.10 FAKE_GUM_ANSWER=0 SHIPPI_N8N_PORT=65536
+check "a port above 65535 is rejected before any prompt or write" \
+  '[[ ! -e "$STACK/compose.yaml" && ! -e "$STACK/.env" ]] && [[ ! -s "$GUM_LOG" ]]'
+
+echo "=== T17: repair a stack with no .env ==="
+mkdir -p "$HOMES/t17/stacks/n8n"
+printf '%s\n' \
+  "# marker: machine-side edit" \
+  "services:" \
+  "  n8n:" \
+  "    image: docker.n8n.io/n8nio/n8n:9.9.9@sha256:deadbeef" \
+  >"$HOMES/t17/stacks/n8n/compose.yaml"
+cp "$HOMES/t17/stacks/n8n/compose.yaml" "$SANDBOX/t17.compose.seed"
+run t17 FAKE_TAILNET_IP=100.64.0.10 FAKE_GUM_ANSWER=0
+check "a compose-only stack keeps its compose.yaml byte-identical, gains .env and starts once" \
+  '[[ -f "$STACK/.env" ]] && "$REAL_CMP" -s "$STACK/compose.yaml" "$SANDBOX/t17.compose.seed" && [[ $(grep -Fc "up -d" "$DOCKER_LOG") -eq 1 ]]'
+
+echo "=== T18: wiring ==="
 check "installer sources the module" \
   'grep -Fq "install/n8n.sh" "$TEST_DIR/install.sh"'
 check "installer runs the optional step" \

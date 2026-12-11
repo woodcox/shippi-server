@@ -141,7 +141,7 @@ _n8n_env_file() {
 install_optional_n8n() {
   section "Optional n8n..."
 
-  local tailnet_ip port key compose_tmp env_tmp ready attempt
+  local tailnet_ip port key compose_tmp env_tmp ready attempt repair
 
   # Every guard below skips with one clear line and returns 0. An optional web
   # service must never be able to abort a working host's install.
@@ -160,7 +160,14 @@ install_optional_n8n() {
   # A non-numeric or privileged port would be pasted straight into the compose
   # "ports" list, where a stray character becomes YAML the daemon cannot parse,
   # and docker cannot bind <1024 as a normal user.
-  if ! [[ $N8N_HOST_PORT =~ ^[0-9]+$ ]] || (( N8N_HOST_PORT < 1024 || N8N_HOST_PORT > 65535 )); then
+  if ! [[ $N8N_HOST_PORT =~ ^[0-9]+$ ]]; then
+    echo "Skipping n8n (SHIPPI_N8N_PORT must be an unprivileged port number, got '$N8N_HOST_PORT')."
+    return 0
+  fi
+  # Bash reads a leading zero as octal, so 01024 would compare as 532 and 01099
+  # would die on "value too great for base". Normalise once, in base 10.
+  port=$((10#$N8N_HOST_PORT))
+  if (( port < 1024 || port > 65535 )); then
     echo "Skipping n8n (SHIPPI_N8N_PORT must be an unprivileged port number, got '$N8N_HOST_PORT')."
     return 0
   fi
@@ -175,7 +182,9 @@ install_optional_n8n() {
 
   # Idempotence: the stack is user-owned after the first install. A reinstall
   # must not undo a machine-side edit, rotate the key or restart the container.
-  if [ -e "$N8N_STACK_DIR/compose.yaml" ]; then
+  # Both files must exist: a compose.yaml without .env is a failed install, not
+  # a finished one, and must stay repairable.
+  if [ -e "$N8N_STACK_DIR/compose.yaml" ] && [ -e "$N8N_STACK_DIR/.env" ]; then
     echo "n8n already installed at $N8N_STACK_DIR; leaving it alone"
     return 0
   fi
@@ -206,8 +215,19 @@ install_optional_n8n() {
   fi
 
   tailnet_ip="$(_n8n_tailnet_ip)"
-  port="$N8N_HOST_PORT"
 
+  # Repair, do not reinstall: compose.yaml may carry a machine-side edit, so
+  # when only .env is missing we write that file and leave compose.yaml alone.
+  repair=0
+  if [ -e "$N8N_STACK_DIR/compose.yaml" ]; then
+    repair=1
+    echo "n8n stack at $N8N_STACK_DIR is missing .env; repairing"
+  fi
+
+  # Write .env before compose.yaml. If a later write fails, the next run can
+  # still finish the stack; the reverse order used to leave a compose.yaml that
+  # the guard mistook for a finished install.
+  #
   # The key is what decrypts credentials already in the data volume, so an
   # existing .env is never rewritten even if only compose.yaml went missing.
   if [ ! -e "$N8N_STACK_DIR/.env" ]; then
@@ -219,28 +239,7 @@ install_optional_n8n() {
       echo "Error: could not generate the n8n encryption key" >&2
       return 0
     fi
-  fi
 
-  compose_tmp="$N8N_STACK_DIR/.compose.yaml.tmp.$$"
-  # umask 022 here, not the caller's: compose.yaml is readable configuration,
-  # while .env below holds the encryption key.
-  if ! ( umask 022; _n8n_compose_yaml "$tailnet_ip" "$port" >"$compose_tmp" ); then
-    rm -f "$compose_tmp"
-    echo "Error: could not write $N8N_STACK_DIR/compose.yaml" >&2
-    return 0
-  fi
-  if ! chmod 0644 "$compose_tmp"; then
-    rm -f "$compose_tmp"
-    echo "Error: could not set permissions on $compose_tmp" >&2
-    return 0
-  fi
-  if ! mv -f "$compose_tmp" "$N8N_STACK_DIR/compose.yaml"; then
-    rm -f "$compose_tmp"
-    echo "Error: could not install $N8N_STACK_DIR/compose.yaml" >&2
-    return 0
-  fi
-
-  if [ ! -e "$N8N_STACK_DIR/.env" ]; then
     env_tmp="$N8N_STACK_DIR/.env.tmp.$$"
     # Write to a temp file and rename, so a half-written .env can never pair a
     # new key with an old data volume.
@@ -262,6 +261,28 @@ install_optional_n8n() {
       return 0
     fi
     rm -f "$env_tmp"
+  fi
+
+  # A repair keeps the user's compose.yaml; only a fresh install writes one.
+  if [ "$repair" -eq 0 ]; then
+    compose_tmp="$N8N_STACK_DIR/.compose.yaml.tmp.$$"
+    # umask 022 here, not the caller's: compose.yaml is readable configuration,
+    # while .env above holds the encryption key.
+    if ! ( umask 022; _n8n_compose_yaml "$tailnet_ip" "$port" >"$compose_tmp" ); then
+      rm -f "$compose_tmp"
+      echo "Error: could not write $N8N_STACK_DIR/compose.yaml" >&2
+      return 0
+    fi
+    if ! chmod 0644 "$compose_tmp"; then
+      rm -f "$compose_tmp"
+      echo "Error: could not set permissions on $compose_tmp" >&2
+      return 0
+    fi
+    if ! mv -f "$compose_tmp" "$N8N_STACK_DIR/compose.yaml"; then
+      rm -f "$compose_tmp"
+      echo "Error: could not install $N8N_STACK_DIR/compose.yaml" >&2
+      return 0
+    fi
   fi
 
   if ! ( cd "$N8N_STACK_DIR" && docker compose -p "$N8N_PROJECT" --project-directory "$N8N_STACK_DIR" up -d ); then

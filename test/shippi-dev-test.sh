@@ -75,10 +75,14 @@ exit 0
 FAKE
 
 # fresh: records its working directory and PATH, which is how the test proves
-# the helper handed the editor a PATH with the CLI prefix on it.
+# the helper handed the editor a PATH with the CLI prefix on it. The exact cwd
+# and argv go in side files so paths with newlines stay distinguishable and do
+# not collide with the devcontainer fake's argument log.
 cat >"$BIN/fresh" <<'FAKE'
 #!/bin/bash
 printf 'fresh cwd=%s path=%s\n' "$PWD" "$PATH" >>"${FAKE_LOG:?}"
+printf '%s' "$PWD" >"${FAKE_LOG:?}.fresh.cwd"
+printf 'fresh argv=%s\n' "$*" >>"${FAKE_LOG:?}.fresh.argv"
 exit 0
 FAKE
 
@@ -381,7 +385,61 @@ run "$H" --nope
 check "unknown option exits 2"   '[[ $RC -eq 2 ]]'
 check "unknown option says so"   'grep -q "unknown option: --nope" <<<"$OUT"'
 
-echo "=== T17: wiring ==="
+echo "=== T17: a project dir with a trailing newline is not confused with its sibling ==="
+H="$(new_home t17)"
+P="$SANDBOX/projects/t17 newline"$'\n'
+SIBLING="${P%$'\n'}"
+mkdir -p "$P/.devcontainer" "$SIBLING/.devcontainer"
+printf '{"image":"alpine:3.20"}\n' >"$P/.devcontainer/devcontainer.json"
+printf '{"image":"alpine:3.20"}\n' >"$SIBLING/.devcontainer/devcontainer.json"
+run "$H" "$P"
+EXPECTED="$LOGS/t17-expected.argv"
+printf 'INVOCATION up\nARG up\nARG --workspace-folder\nARG %s\n' "$P" >"$EXPECTED"
+check "exit zero"                       '[[ $RC -eq 0 ]]'
+check "CLI got the newline dir intact"  'cmp -s "$LOG.argv" "$EXPECTED"'
+printf '%s' "$P" >"$LOGS/t17-expected.cwd"
+check "Fresh ran in the newline dir"    'cmp -s "$LOG.fresh.cwd" "$LOGS/t17-expected.cwd"'
+
+echo "=== T17b: a CLI dir with a trailing newline is not confused with its sibling ==="
+H="$(new_home t17b)"
+P="$(new_project t17b devcontainer)"
+CLI_SIBLING="$SANDBOX/t17b-cli"
+CLI_NEWLINE="$CLI_SIBLING"$'\n'
+mkdir -p "$CLI_NEWLINE" "$CLI_SIBLING"
+cp "$BIN/devcontainer" "$CLI_NEWLINE/devcontainer"
+chmod +x "$CLI_NEWLINE/devcontainer"
+mv "$BIN/devcontainer" "$BIN/devcontainer.off"
+LOG="$LOGS/case-$RANDOM.log"
+: >"$LOG"
+: >"$LOG.argv"
+OUT="$(cd / && env HOME="$H" PATH="$CLI_NEWLINE:$BIN:$SYSTOOLS" FAKE_LOG="$LOG" \
+  "$BASH_BIN" "$SCRIPT_BIN_PATH" "$P" 2>&1)"
+RC=$?
+mv "$BIN/devcontainer.off" "$BIN/devcontainer"
+check "exit zero"                       '[[ $RC -eq 0 ]]'
+check "CLI ran and Fresh opened"        'grep -q "^fresh cwd=$P " "$LOG"'
+
+echo "=== T18: Fresh found through a relative PATH entry survives cd into the project ==="
+H="$(new_home t18)"
+P="$(new_project t18 devcontainer)"
+WORK="$SANDBOX/cases/t18"
+mkdir -p "$WORK/editor-tools"
+cp "$BIN/fresh" "$WORK/editor-tools/fresh"
+chmod +x "$WORK/editor-tools/fresh"
+mv "$BIN/fresh" "$BIN/fresh.off"
+LOG="$LOGS/case-$RANDOM.log"
+: >"$LOG"
+: >"$LOG.argv"
+OUT="$(cd "$WORK" && env HOME="$H" PATH="editor-tools:$BIN:$SYSTOOLS" FAKE_LOG="$LOG" \
+  "$BASH_BIN" "$SCRIPT_BIN_PATH" "$P" 2>&1)"
+RC=$?
+mv "$BIN/fresh.off" "$BIN/fresh"
+printf '%s' "$P" >"$SANDBOX/t18-expected.cwd"
+check "exit zero"                       '[[ $RC -eq 0 ]]'
+check "Fresh cwd is the project"        'cmp -s "$LOG.fresh.cwd" "$SANDBOX/t18-expected.cwd"'
+check "Fresh got the project argument"  'grep -qxF "fresh argv=." "$LOG.fresh.argv"'
+
+echo "=== T19: wiring ==="
 check "bin copies every script"       'grep -q "cp -Rf \"\$INSTALLER_DIR/bin/\"\*" "$TEST_DIR/install/config.sh"'
 check "shippi-help lists it"          'grep -q "shippi-dev" "$TEST_DIR/bin/shippi-help"'
 check "README lists it"               'grep -q "shippi-dev" "$TEST_DIR/README.md"'

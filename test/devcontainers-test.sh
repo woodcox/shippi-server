@@ -424,6 +424,16 @@ check "exit zero"             '[[ $RC -eq 0 ]]'
 check "names the setting"     'grep -q "is not a whole number of seconds" <<<"$OUT"'
 check "installs anyway"       'grep -q "✓ devcontainer 0.91.0" <<<"$OUT"'
 
+echo "=== T17: exported DEVCONTAINER_PREFIX override is honoured ==="
+H="$(fresh t17)"
+PREFIX="$SANDBOX/custom-devcontainers"
+run "$H" FAKE_NPM_VERSION=0.91.0 FAKE_INSTALLED_VERSION=0.91.0 DEVCONTAINER_PREFIX="$PREFIX"
+check "exit zero"                       '[[ $RC -eq 0 ]]'
+check "installs under the override"     'grep -qF -- "--prefix $PREFIX" "$LOG"'
+check "binary lands under the override" '[[ -x "$PREFIX/bin/devcontainer" ]]'
+check "default HOME prefix untouched"   '[[ ! -e "$H/.devcontainers" ]]'
+check "reports the new version"         'grep -q "✓ devcontainer 0.91.0" <<<"$OUT"'
+
 echo
 echo "passed: $PASS  failed: $FAIL"
 [[ $FAIL -eq 0 ]]

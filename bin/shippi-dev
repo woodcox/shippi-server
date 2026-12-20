@@ -160,8 +160,12 @@ main() {
   [ -d "$dir" ] || die "not a directory: $dir"
   # Physical path: the workspace folder is recorded in the container labels
   # and matched on later runs, so a symlinked spelling would create a second
-  # container for the same project.
-  dir="$(CDPATH= cd -- "$dir" && pwd -P)"
+  # container for the same project. The x sentinel keeps a trailing newline in
+  # the directory name from being stripped by command substitution; the
+  # newline removed after it is pwd's own line terminator.
+  dir="$(CDPATH= cd -- "$dir" && pwd -P && printf x)"
+  dir="${dir%x}"
+  dir="${dir%$'\n'}"
 
   command -v docker >/dev/null 2>&1 || die "docker is not installed; run install.sh"
   docker info >/dev/null 2>&1 ||
@@ -179,10 +183,15 @@ main() {
   # system-wide install won the PATH lookup above.
   case "$cli" in
     */*)
-      local cli_dir="${cli%/*}"
+      local cli_dir="${cli%/*}" cli_name="${cli##*/}"
       [ -n "$cli_dir" ] || cli_dir=/
-      cli="$(CDPATH= cd -- "$cli_dir" && pwd -P)/${cli##*/}"
-      export PATH="${cli%/*}:$PATH"
+      # The x sentinel preserves a trailing newline in the directory name;
+      # the newline after it is pwd's own line terminator.
+      cli_dir="$(CDPATH= cd -- "$cli_dir" && pwd -P && printf x)"
+      cli_dir="${cli_dir%x}"
+      cli_dir="${cli_dir%$'\n'}"
+      cli="$cli_dir/$cli_name"
+      export PATH="$cli_dir:$PATH"
       ;;
   esac
 
@@ -210,11 +219,26 @@ main() {
     exec "$cli" exec --workspace-folder "$dir" sh -l
   fi
 
-  if ! command -v fresh >/dev/null 2>&1; then
+  local fresh_path
+  if ! fresh_path="$(command -v fresh 2>/dev/null && printf x)"; then
     printf 'The container is up, but Fresh is not installed, so there is nothing to attach.\nInstall it with install.sh, or open a shell with:\n  %q exec --workspace-folder %q sh -l\n' \
       "$cli" "$dir" >&2
     exit 1
   fi
+  fresh_path="${fresh_path%x}"
+  fresh_path="${fresh_path%$'\n'}"
+  # Resolve Fresh before cd, for the same reason as the CLI above: a relative
+  # PATH entry stops resolving once we enter the project.
+  case "$fresh_path" in
+    */*)
+      local fresh_dir="${fresh_path%/*}" fresh_name="${fresh_path##*/}"
+      [ -n "$fresh_dir" ] || fresh_dir=/
+      fresh_dir="$(CDPATH= cd -- "$fresh_dir" && pwd -P && printf x)"
+      fresh_dir="${fresh_dir%x}"
+      fresh_dir="${fresh_dir%$'\n'}"
+      fresh_path="$fresh_dir/$fresh_name"
+      ;;
+  esac
 
   if [ "$attachable" -eq 1 ]; then
     printf 'Container up. Fresh will offer "Reopen in Container"; if it does not, run Dev Container: Attach (Ctrl+P).\n'
@@ -222,7 +246,7 @@ main() {
     printf 'Container up. Fresh will not attach for .devcontainer.json; move it to .devcontainer/devcontainer.json to get the container inside the editor.\n'
   fi
   cd "$dir"
-  exec fresh .
+  exec "$fresh_path" .
 }
 
 main "$@"

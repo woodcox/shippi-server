@@ -19,7 +19,9 @@
 # Sourced by install.sh; relies on section from the installer.
 
 DEVCONTAINER_CLI_PACKAGE="@devcontainers/cli"
-DEVCONTAINER_PREFIX="$HOME/.devcontainers"
+# Same override bin/shippi-dev honours, so the prefix it searches is the one
+# this module installs into.
+DEVCONTAINER_PREFIX="${DEVCONTAINER_PREFIX:-$HOME/.devcontainers}"
 
 # Version of the managed install, empty when there is none.
 #

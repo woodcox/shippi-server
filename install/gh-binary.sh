@@ -38,11 +38,7 @@ install_msedit_binary() {
       ;;
   esac
 
-  version="$(github_latest_tag microsoft/edit)" || {
-    echo "Error: could not determine the latest MS Edit release (GitHub API unreachable or rate limited)" >&2
-    return 1
-  }
-  version="${version#v}"   # release tag is v2.0.0, asset filenames are not
+  version="$(_latest_release microsoft/edit "MS Edit")" || return 1
 
   if command -v msedit &>/dev/null; then
     current_version="$(msedit --version 2>/dev/null | awk 'NR==1{print $NF}')"
@@ -54,17 +50,26 @@ install_msedit_binary() {
   fi
 
   asset="edit-${version}-${arch}-linux-gnu.tar.gz"
-  tmpdir="$(mktemp -d)"
+  tmpdir="$(_github_release_fetch microsoft/edit "$version" "$asset")" || return 1
 
-  curl -fL "https://github.com/microsoft/edit/releases/download/v${version}/${asset}" -o "$tmpdir/msedit.tar.gz"
-  tar -xzf "$tmpdir/msedit.tar.gz" -C "$tmpdir"
+  tar -xzf "$tmpdir/${asset}" -C "$tmpdir" || {
+    echo "Error: could not extract ${asset}" >&2
+    rm -rf "$tmpdir"
+    return 1
+  }
 
   # The release ships a single bare binary named `edit`, which would shadow
-  # the `edit(1)` line editor every Debian install already has. Install it
-  # under the name the project uses for it, as its own README and Homebrew
-  # formula do.
-  mkdir -p "$HOME/.local/bin"
-  install -m 0755 "$tmpdir/edit" "$HOME/.local/bin/msedit"
+  # the `edit(1)` line editor every Debian install already has. Rename it
+  # before the shared install helper so it lands as `msedit`, as its own
+  # README and Homebrew formula call it.
+  if ! mv "$tmpdir/edit" "$tmpdir/msedit"; then
+    rm -rf "$tmpdir"
+    return 1
+  fi
+  _install_local_bin "$tmpdir/msedit" || {
+    rm -rf "$tmpdir"
+    return 1
+  }
 
   rm -rf "$tmpdir"
   echo "✓ MS Edit ${version} (as 'msedit')"
@@ -88,11 +93,7 @@ install_yazi_binary() {
       ;;
   esac
 
-  version="$(github_latest_tag sxyazi/yazi)" || {
-    echo "Error: could not determine the latest Yazi release (GitHub API unreachable or rate limited)" >&2
-    return 1
-  }
-  version="${version#v}"
+  version="$(_latest_release sxyazi/yazi Yazi)" || return 1
 
   if command -v yazi &>/dev/null; then
     yazi_bin="$(command -v yazi)"
@@ -112,15 +113,9 @@ install_yazi_binary() {
   # 2.36, so that asset cannot even start there. The musl build is statically
   # linked and runs on every release this installer supports.
   dir="yazi-${arch}-unknown-linux-musl"
-  tmpdir="$(mktemp -d)"
+  tmpdir="$(_github_release_fetch sxyazi/yazi "$version" "${dir}.zip")" || return 1
 
-  if ! curl -fL "https://github.com/sxyazi/yazi/releases/download/v${version}/${dir}.zip" \
-       -o "$tmpdir/yazi.zip"; then
-    echo "Error: could not download Yazi ${version}" >&2
-    rm -rf "$tmpdir"
-    return 1
-  fi
-  if ! unzip -q "$tmpdir/yazi.zip" -d "$tmpdir"; then
+  if ! unzip -q "$tmpdir/${dir}.zip" -d "$tmpdir"; then
     echo "Error: could not extract Yazi ${version}" >&2
     rm -rf "$tmpdir"
     return 1
@@ -128,12 +123,10 @@ install_yazi_binary() {
 
   # Both binaries are installed: yazi is the TUI and ya is its CLI companion,
   # which the release ships and the shell completions expect.
-  mkdir -p "$HOME/.local/bin"
-  if ! install -m 0755 "$tmpdir/$dir/yazi" "$tmpdir/$dir/ya" "$HOME/.local/bin/"; then
-    echo "Error: could not install Yazi to $HOME/.local/bin" >&2
+  _install_local_bin "$tmpdir/$dir/yazi" "$tmpdir/$dir/ya" || {
     rm -rf "$tmpdir"
     return 1
-  fi
+  }
 
   rm -rf "$tmpdir"
   echo "✓ Yazi ${version}"
@@ -193,11 +186,7 @@ install_fresh_binary() {
       ;;
   esac
 
-  version="$(github_latest_tag sinelaw/fresh)" || {
-    echo "Error: could not determine the latest Fresh release (GitHub API unreachable or rate limited)" >&2
-    return 1
-  }
-  version="${version#v}"
+  version="$(_latest_release sinelaw/fresh Fresh)" || return 1
 
   if command -v fresh &>/dev/null; then
     current_version="$(fresh --version 2>/dev/null | awk 'NR==1{print $NF}')"
@@ -235,24 +224,17 @@ install_fresh_binary() {
     ext="tar.gz"
   fi
   asset="${subdir}.${ext}"
-  tmpdir="$(mktemp -d)"
+  tmpdir="$(_github_release_fetch sinelaw/fresh "$version" "$asset")" || return 1
 
-  curl -fL "https://github.com/sinelaw/fresh/releases/download/v${version}/${asset}" -o "$tmpdir/fresh.${ext}" || {
-    echo "Error: could not download Fresh ${version} from ${asset}" >&2
-    rm -rf "$tmpdir"
-    return 1
-  }
   # The binary sits one level down inside a directory named after the target
   # triple, so pull just it rather than unpacking ~40MB of icons next to it.
-  tar -xf "$tmpdir/fresh.${ext}" -C "$tmpdir" --strip-components=1 "${subdir}/fresh" || {
+  tar -xf "$tmpdir/${asset}" -C "$tmpdir" --strip-components=1 "${subdir}/fresh" || {
     echo "Error: could not extract ${asset}" >&2
     rm -rf "$tmpdir"
     return 1
   }
 
-  mkdir -p "$HOME/.local/bin"
-  install -m 0755 "$tmpdir/fresh" "$HOME/.local/bin/fresh" || {
-    echo "Error: could not install fresh to $HOME/.local/bin" >&2
+  _install_local_bin "$tmpdir/fresh" || {
     rm -rf "$tmpdir"
     return 1
   }
@@ -279,11 +261,7 @@ install_lazygit_binary() {
       ;;
   esac
 
-  version="$(github_latest_tag jesseduffield/lazygit)" || {
-    echo "Error: could not determine the latest lazygit release (GitHub API unreachable or rate limited)" >&2
-    return 1
-  }
-  version="${version#v}"   # release tag is v0.x.y, filenames are not
+  version="$(_latest_release jesseduffield/lazygit lazygit)" || return 1
 
   if command -v lazygit &>/dev/null; then
     # lazygit prints "... version=0.66.2, ..., git version=2.39.5". Match the
@@ -298,22 +276,15 @@ install_lazygit_binary() {
   fi
 
   asset="lazygit_${version}_Linux_${arch}.tar.gz"
-  tmpdir="$(mktemp -d)"
+  tmpdir="$(_github_release_fetch jesseduffield/lazygit "$version" "$asset")" || return 1
 
-  curl -fL "https://github.com/jesseduffield/lazygit/releases/download/v${version}/${asset}" -o "$tmpdir/lazygit.tar.gz" || {
-    echo "Error: could not download lazygit ${version}" >&2
-    rm -rf "$tmpdir"
-    return 1
-  }
-  tar -xzf "$tmpdir/lazygit.tar.gz" -C "$tmpdir" lazygit || {
+  tar -xzf "$tmpdir/${asset}" -C "$tmpdir" lazygit || {
     echo "Error: could not extract lazygit ${version}" >&2
     rm -rf "$tmpdir"
     return 1
   }
 
-  mkdir -p "$HOME/.local/bin"
-  install -m 0755 "$tmpdir/lazygit" "$HOME/.local/bin/lazygit" || {
-    echo "Error: could not install lazygit to $HOME/.local/bin" >&2
+  _install_local_bin "$tmpdir/lazygit" || {
     rm -rf "$tmpdir"
     return 1
   }

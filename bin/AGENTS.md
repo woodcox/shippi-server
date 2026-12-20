@@ -9,9 +9,9 @@ just Bash.
 
 - `bin/` — user-facing commands: `shippi-setup`, `shippi-harden`,
   `shippi-refresh`, `shippi-ssh`, `shippi-help`.
-- `install.sh` — installer entry point; sources the modules in `install/`:
-  `debian.sh`, `docker.sh`, `binary.sh`, `config.sh`, `runtime.sh`,
-  `ai-tools.sh`.
+- `install.sh` — installer entry point; sources the shared helpers and the
+  modules in `install/`: `helpers/github.sh`, `debian.sh`, `docker.sh`,
+  `runtime.sh`, `config.sh`, `gh-binary.sh`, `tailcat.sh`, `ai-tools.sh`.
 - `config/` — dotfiles copied into `$HOME` (shell, git, mise, opencode,
   lazygit, btop, starship, …).
 - `test/` — self-contained test runners, no framework.

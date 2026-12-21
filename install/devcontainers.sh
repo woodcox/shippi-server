@@ -98,6 +98,11 @@ install_optional_devcontainer_cli() {
     return 0
   fi
 
+  if [ "$action" != skip ] && ! command -v timeout &>/dev/null; then
+    echo "Skipping devcontainer (timeout not found)." >&2
+    return 0
+  fi
+
   case "$action" in
     skip)
       if [ "$installed" = "$latest" ]; then
@@ -158,10 +163,7 @@ install_optional_devcontainer_cli() {
     echo "Warning: DEVCONTAINER_INSTALL_TIMEOUT='${limit}' is not a whole number of seconds; using 600" >&2
     limit=600
   fi
-  local -a deadline=()
-  if command -v timeout &>/dev/null; then
-    deadline=(timeout "$limit")
-  fi
+  local -a deadline=(timeout "$limit")
 
   # Explicit --version and --prefix: the installer's defaults are Node 20 and
   # ~/.devcontainers, but neither may drift with the script's own releases.

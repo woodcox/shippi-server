@@ -13,6 +13,11 @@
 
 set -uo pipefail
 
+# Clear overrides inherited from the caller's shell: a real DEVCONTAINER_PREFIX
+# would point the fake installer at a real installation, and an inherited
+# timeout would skew T15/T16. T17 exercises the prefix override explicitly.
+unset DEVCONTAINER_PREFIX DEVCONTAINER_INSTALL_TIMEOUT
+
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SOURCE_FILE="$TEST_DIR/install/devcontainers.sh"
 PASS=0
@@ -35,14 +40,21 @@ SANDBOX="$(mktemp -d)" || exit 1
 trap 'rm -rf "$SANDBOX"' EXIT
 BIN="$SANDBOX/bin"
 SYSTOOLS="$SANDBOX/systools"
+SYSTOOLS_NO_TIMEOUT="$SANDBOX/systools-no-timeout"
 LOGS="$SANDBOX/logs"
 RUNNER="$SANDBOX/runner.sh"
-mkdir -p "$BIN" "$SYSTOOLS" "$LOGS"
+mkdir -p "$BIN" "$SYSTOOLS" "$SYSTOOLS_NO_TIMEOUT" "$LOGS"
 
 # A PATH holding only the tools the module and the fakes call, so "gum is
 # missing" can be simulated on a box where the real gum exists in /usr/bin.
 for tool in head mktemp rm mkdir chmod cat jq sort tail timeout sleep; do
   ln -s "$(command -v "$tool")" "$SYSTOOLS/$tool"
+done
+
+# The same tools without timeout(1), so the module's missing-timeout guard can
+# be tested on a box where timeout is installed.
+for tool in head mktemp rm mkdir chmod cat jq sort tail sleep; do
+  ln -s "$(command -v "$tool")" "$SYSTOOLS_NO_TIMEOUT/$tool"
 done
 
 # ---------------------------------------------------------------- fakes
@@ -201,6 +213,15 @@ run() {
   OUT="$(cat "$LOGS/$name.out")"
   LOG="$LOGS/$name.log"
   TMPCASE="$tmp"
+}
+
+# run_no_timeout <home> [env assignments...]: the same run, but with a PATH
+# that has no timeout(1), to exercise the module's guard on a box where
+# timeout exists.
+run_no_timeout() {
+  local home="$1"
+  shift || true
+  run "$home" PATH="$BIN:$SYSTOOLS_NO_TIMEOUT" "$@"
 }
 
 # run_no_tty <home> [env assignments...]: the same run, but detached from any
@@ -433,6 +454,34 @@ check "installs under the override"     'grep -qF -- "--prefix $PREFIX" "$LOG"'
 check "binary lands under the override" '[[ -x "$PREFIX/bin/devcontainer" ]]'
 check "default HOME prefix untouched"   '[[ ! -e "$H/.devcontainers" ]]'
 check "reports the new version"         'grep -q "✓ devcontainer 0.91.0" <<<"$OUT"'
+
+echo "=== T18: timeout missing -> skip before downloading, run continues ==="
+H="$(fresh t18)"
+run_no_timeout "$H" FAKE_NPM_VERSION=0.91.0 FAKE_INSTALLED_VERSION=0.91.0
+check "exit zero"               '[[ $RC -eq 0 ]]'
+check "says why on stderr"      'grep -q "Skipping devcontainer (timeout not found)." <<<"$OUT"'
+check "no prompt"               '! grep -q "^confirm" "$LOG"'
+check "no download"             '! grep -q "raw.githubusercontent.com" "$LOG"'
+check "never runs a script"     '! grep -q "^sh " "$LOG"'
+check "no binary"               '[[ ! -e "$H/.devcontainers/bin/devcontainer" ]]'
+check "temp dir cleaned up"     '[[ -z "$(ls -A "$TMPCASE")" ]]'
+
+echo "=== T19: inherited DEVCONTAINER_* overrides are cleared at startup ==="
+if [ "${_DEVCONTAINER_TEST_CHILD:-0}" = 1 ]; then
+  check "DEVCONTAINER_PREFIX cleared at startup"           '[[ -z "${DEVCONTAINER_PREFIX:-}" ]]'
+  check "DEVCONTAINER_INSTALL_TIMEOUT cleared at startup"  '[[ -z "${DEVCONTAINER_INSTALL_TIMEOUT:-}" ]]'
+else
+  SENTINEL="$SANDBOX/real-devcontainers"
+  if env _DEVCONTAINER_TEST_CHILD=1 DEVCONTAINER_PREFIX="$SENTINEL" \
+    DEVCONTAINER_INSTALL_TIMEOUT=1 "$BASH_BIN" "$TEST_DIR/test/devcontainers-test.sh" \
+    >"$LOGS/t19-child.out" 2>&1; then
+    check "suite passes with an inherited prefix" 'true'
+  else
+    cat "$LOGS/t19-child.out" >&2
+    check "suite passes with an inherited prefix" 'false'
+  fi
+  check "sentinel prefix untouched" '[[ ! -e "$SENTINEL" ]]'
+fi
 
 echo
 echo "passed: $PASS  failed: $FAIL"

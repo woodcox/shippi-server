@@ -419,7 +419,7 @@ test_happy_path() {
     return 1
   }
 
-  bundle="$snap/repos/work/repo.bundle"
+  bundle="$snap/repos/bundles/work/repo.bundle"
   [[ -s $bundle ]] || {
     printf '        repo bundle missing or empty\n'
     return 1
@@ -932,21 +932,21 @@ test_bundle_paths_preserve_structure() {
   }
   s="$(snapshot_of "$d")"
   # Preserving "/" must not let work/a/b and work/a__b collide on one bundle.
-  [[ -s "$s/repos/work/a/b.bundle" ]] || {
-    printf '        nested repo bundle missing (%s)\n' "$s/repos/work/a/b.bundle"
+  [[ -s "$s/repos/bundles/work/a/b.bundle" ]] || {
+    printf '        nested repo bundle missing (%s)\n' "$s/repos/bundles/work/a/b.bundle"
     return 1
   }
-  [[ -s "$s/repos/work/a__b.bundle" ]] || {
+  [[ -s "$s/repos/bundles/work/a__b.bundle" ]] || {
     printf '        underscore repo bundle missing\n'
     return 1
   }
   # Identical repositories can produce byte-identical bundles, so the inode (not
   # the content) is what proves they were not flattened onto one file.
-  [[ $(stat -c %i "$s/repos/work/a/b.bundle") != "$(stat -c %i "$s/repos/work/a__b.bundle")" ]] || {
+  [[ $(stat -c %i "$s/repos/bundles/work/a/b.bundle") != "$(stat -c %i "$s/repos/bundles/work/a__b.bundle")" ]] || {
     printf '        two repositories share one inode\n'
     return 1
   }
-  test_git -C "$TEST_HOME/work/a/b" bundle verify "$s/repos/work/a/b.bundle" >/dev/null 2>&1 || {
+  test_git -C "$TEST_HOME/work/a/b" bundle verify "$s/repos/bundles/work/a/b.bundle" >/dev/null 2>&1 || {
     printf '        nested bundle does not verify\n'
     return 1
   }
@@ -954,10 +954,46 @@ test_bundle_paths_preserve_structure() {
     printf '        repos.txt does not record the nested path\n'
     return 1
   }
+  grep -q '^  bundle: bundles/work/a/b.bundle$' "$s/repos/repos.txt" || {
+    printf '        repos.txt does not record the bundles/ path\n'
+    return 1
+  }
   # --verify must find bundles in subdirectories too.
   out="$(run_backup --verify "$s" 2>&1)"; rc=$?
   [[ $rc -eq 0 ]] || {
     printf '        --verify on structure-preserving bundles exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+}
+
+test_repo_named_repos_txt_does_not_block_inventory() {
+  # A repository under $HOME/repos.txt/ must not collide with the repos/repos.txt
+  # inventory file: bundles live in repos/bundles/, so the run succeeds.
+  local hh="$ROOT/repostxthome" d="$ROOT/repostxtdest" r out rc s
+  r="$hh/repos.txt/service"
+  mkdir -p "$r"
+  test_git -C "$r" init -q || return 1
+  test_git -C "$r" config user.email test@example.com
+  test_git -C "$r" config user.name Test
+  printf 'data\n' >"$r/file.txt"
+  test_git -C "$r" add file.txt
+  test_git -C "$r" commit -qm 'initial' || return 1
+
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        backup with a repo named repos.txt exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s="$(snapshot_of "$d")"
+  [[ -f "$s/repos/repos.txt" &&
+     -s "$s/repos/bundles/repos.txt/service.bundle" ]] || {
+    printf '        the repos.txt inventory or its bundle is missing\n'
+    return 1
+  }
+  grep -q '^  bundle: bundles/repos.txt/service.bundle$' "$s/repos/repos.txt" || {
+    printf '        repos.txt does not record the bundles/ path\n'
     return 1
   }
 }
@@ -991,7 +1027,7 @@ test_dest_with_glob_chars_is_excluded() {
     printf '        the destination was copied into the snapshot\n'
     return 1
   }
-  [[ -f "$s/home/backup1/file.txt" && -s "$s/repos/backup1.bundle" ]] || {
+  [[ -f "$s/home/backup1/file.txt" && -s "$s/repos/bundles/backup1.bundle" ]] || {
     printf '        the bracketed prune excluded the literal backup1 sibling\n'
     return 1
   }
@@ -1029,7 +1065,7 @@ test_dest_with_literal_backslash_is_excluded() {
   }
   # find -path is different: its backslash is always an escape, so the literal
   # destination needs a doubled backslash or the prune also hides backupb.
-  [[ -f "$s/home/backupb/file.txt" && -s "$s/repos/backupb.bundle" ]] || {
+  [[ -f "$s/home/backupb/file.txt" && -s "$s/repos/bundles/backupb.bundle" ]] || {
     printf '        the backslash prune excluded the literal backupb sibling\n'
     return 1
   }
@@ -1097,11 +1133,11 @@ test_symlinked_home_repos_are_discovered() {
     printf '        home data was not copied under a symlinked HOME\n'
     return 1
   }
-  [[ -s "$s/repos/work/repo.bundle" ]] || {
+  [[ -s "$s/repos/bundles/work/repo.bundle" ]] || {
     printf '        repo bundle missing under a symlinked HOME\n'
     return 1
   }
-  test_git -C "$realhome/work/repo" bundle verify "$s/repos/work/repo.bundle" >/dev/null 2>&1 || {
+  test_git -C "$realhome/work/repo" bundle verify "$s/repos/bundles/work/repo.bundle" >/dev/null 2>&1 || {
     printf '        repo bundle under a symlinked HOME does not verify\n'
     return 1
   }
@@ -1516,7 +1552,7 @@ test_verify_includes_hidden_directory_bundles() {
     return 1
   }
   s="$(snapshot_of "$d")"
-  [[ -s "$s/repos/work/.private/repo.bundle" ]] || {
+  [[ -s "$s/repos/bundles/work/.private/repo.bundle" ]] || {
     printf '        hidden repo bundle missing\n'
     return 1
   }
@@ -1525,7 +1561,7 @@ test_verify_includes_hidden_directory_bundles() {
     printf '        --verify exited %s:\n%s\n' "$rc" "$out"
     return 1
   }
-  [[ $out == *".private/repo.bundle: bundle OK"* ]] || {
+  [[ $out == *"repos/bundles/work/.private/repo.bundle: bundle OK"* ]] || {
     printf '        --verify did not verify the hidden-directory bundle:\n%s\n' "$out"
     return 1
   }
@@ -2381,7 +2417,7 @@ test_inherited_git_dir_does_not_redirect_bundles() {
       "$(cat "$s/repos/repos.txt")"
     return 1
   }
-  [[ -s "$s/repos/work/repo.bundle" ]] || {
+  [[ -s "$s/repos/bundles/work/repo.bundle" ]] || {
     printf '        the real fixture bundle is missing\n'
     return 1
   }
@@ -2449,7 +2485,7 @@ test_full_repo_bundle_restores_and_is_ok() {
     printf '        MANIFEST does not report repos as ok\n'
     return 1
   }
-  bundle="$s/repos/work/repo.bundle"
+  bundle="$s/repos/bundles/work/repo.bundle"
   [[ -s $bundle ]] || {
     printf '        full repo bundle missing or empty\n'
     return 1
@@ -2483,7 +2519,7 @@ test_empty_repo_is_skipped_without_failing() {
     printf '        repos.txt does not record the empty repository as skipped\n'
     return 1
   }
-  [[ ! -e "$s/repos/work/empty.bundle" ]] || {
+  [[ ! -e "$s/repos/bundles/work/empty.bundle" ]] || {
     printf '        an empty repository produced a bundle\n'
     return 1
   }
@@ -2523,7 +2559,7 @@ test_shallow_repo_bundle_is_flagged_failed() {
     printf '        MANIFEST does not report repos as failed:\n%s\n' "$(grep '^  repos:' "$s/MANIFEST.txt")"
     return 1
   }
-  [[ ! -e "$s/repos/work/shallow.bundle" ]] || {
+  [[ ! -e "$s/repos/bundles/work/shallow.bundle" ]] || {
     printf '        a shallow repo produced a bundle that was kept\n'
     return 1
   }
@@ -2753,15 +2789,15 @@ test_bare_repository_is_discovered() {
     return 1
   }
   s="$(snapshot_of "$d")"
-  [[ -s "$s/repos/project.git.bundle" ]] || {
+  [[ -s "$s/repos/bundles/project.git.bundle" ]] || {
     printf '        bare repository at $HOME/project.git was not bundled\n'
     return 1
   }
-  [[ -s "$s/repos/work/plainbare.bundle" ]] || {
+  [[ -s "$s/repos/bundles/work/plainbare.bundle" ]] || {
     printf '        bare repository without a .git suffix was not bundled\n'
     return 1
   }
-  [[ ! -e "$s/repos/.cache" && ! -e "$s/repos/cached.git.bundle" ]] || {
+  [[ ! -e "$s/repos/.cache" && ! -e "$s/repos/bundles/cached.git.bundle" ]] || {
     printf '        a bare repository inside a cache directory was bundled\n'
     return 1
   }
@@ -2769,7 +2805,7 @@ test_bare_repository_is_discovered() {
     printf '        repos.txt does not list project.git\n'
     return 1
   }
-  test_git -C "$hh/project.git" bundle verify "$s/repos/project.git.bundle" \
+  test_git -C "$hh/project.git" bundle verify "$s/repos/bundles/project.git.bundle" \
     >/dev/null 2>&1 || {
     printf '        bare repository bundle does not verify\n'
     return 1
@@ -2864,7 +2900,7 @@ SHIM
     printf '        repos.txt does not name the missing objects:\n%s\n' "$(cat "$s/repos/repos.txt")"
     return 1
   }
-  [[ ! -e "$s/repos/work/partial.bundle" ]] || {
+  [[ ! -e "$s/repos/bundles/work/partial.bundle" ]] || {
     printf '        a bundle was kept for a repository with missing objects\n'
     return 1
   }
@@ -3469,6 +3505,7 @@ test_plain_retiring_like_dir_survives_while_retirement_retried() {
   printf 'keep me\n' >"$h/.shippi-retiring-notes/notes.txt"
   mkdir -p "$h/.shippi-retiring/interrupted-old"
   chmod 700 "$h/.shippi-retiring"
+  : >"$h/.shippi-retiring/.shippi-retiring-owner"
   : >"$h/.shippi-retiring/interrupted-old/.shippi-snapshot"
   printf 'partial\n' >"$h/.shippi-retiring/interrupted-old/partial.txt"
 
@@ -3489,8 +3526,113 @@ test_plain_retiring_like_dir_survives_while_retirement_retried() {
     printf '        a plain .shippi-retiring-* user directory was deleted\n'
     return 1
   }
-  [[ -z "$(find "$h/.shippi-retiring" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]] || {
+  [[ -z "$(find "$h/.shippi-retiring" -mindepth 1 -maxdepth 1 \
+    ! -name .shippi-retiring-owner -print -quit 2>/dev/null)" ]] || {
     printf '        an interrupted retirement inside .shippi-retiring/ was not retried\n'
+    return 1
+  }
+}
+
+test_unowned_retiring_dir_is_preserved() {
+  # A plain .shippi-retiring without the owner marker was not created by
+  # shippi-backup, so pruning must refuse it and delete nothing inside it even
+  # when entries carry .shippi-snapshot markers.
+  local hh="$ROOT/unownedretirehome" d="$ROOT/unownedretiredest"
+  local out rc s1 h
+  mkdir -p "$hh/work"
+  printf 'data\n' >"$hh/work/file.txt"
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        first backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s1="$(snapshot_of "$d")"
+  h="$(dirname "$s1")"
+
+  mkdir -p "$h/.shippi-retiring/marked" "$h/.shippi-retiring/plain"
+  chmod 700 "$h/.shippi-retiring"
+  : >"$h/.shippi-retiring/marked/.shippi-snapshot"
+  printf 'keep\n' >"$h/.shippi-retiring/marked/file.txt"
+  printf 'keep too\n' >"$h/.shippi-retiring/plain/file.txt"
+
+  sleep 1
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes --prune 1 </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 1 ]] || {
+    printf '        pruning with an unowned retirement dir exited %s, expected 1:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  [[ $out == *"refusing to use retirement directory $h/.shippi-retiring: not created by shippi-backup"* ]] || {
+    printf '        the retirement directory refusal was not reported:\n%s\n' "$out"
+    return 1
+  }
+  [[ ! -e "$h/.shippi-retiring/.shippi-retiring-owner" ]] || {
+    printf '        an owner marker was written for a pre-existing directory\n'
+    return 1
+  }
+  [[ -f "$h/.shippi-retiring/marked/.shippi-snapshot" &&
+     -f "$h/.shippi-retiring/marked/file.txt" &&
+     -f "$h/.shippi-retiring/plain/file.txt" ]] || {
+    printf '        an entry inside an unowned retirement directory was removed\n'
+    return 1
+  }
+  [[ -d $s1 && -f "$s1/.shippi-snapshot" ]] || {
+    printf '        a snapshot was retired despite the unowned retirement directory\n'
+    return 1
+  }
+}
+
+test_marked_retirement_dir_preserves_unmarked_entries() {
+  # Inside an owned retirement directory only entries carrying the snapshot
+  # marker are deleted; an unmarked directory is preserved user data and does
+  # not make the run fail.
+  local hh="$ROOT/markedretirehome" d="$ROOT/markedretiredest"
+  local out rc s1 s2 h
+  mkdir -p "$hh/work"
+  printf 'data\n' >"$hh/work/file.txt"
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        first backup exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s1="$(snapshot_of "$d")"
+  h="$(dirname "$s1")"
+
+  mkdir -p "$h/.shippi-retiring/retired" "$h/.shippi-retiring/userdata"
+  chmod 700 "$h/.shippi-retiring"
+  : >"$h/.shippi-retiring/.shippi-retiring-owner"
+  : >"$h/.shippi-retiring/retired/.shippi-snapshot"
+  printf 'old\n' >"$h/.shippi-retiring/retired/file.txt"
+  printf 'keep\n' >"$h/.shippi-retiring/userdata/file.txt"
+
+  sleep 1
+  out="$(env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    HOME="$hh" PATH="$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
+    bash "$SCRIPT" --dest "$d" --allow-unmounted --yes --prune 1 </dev/null 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] || {
+    printf '        pruning with an owned retirement dir exited %s:\n%s\n' "$rc" "$out"
+    return 1
+  }
+  s2="$(snapshot_of "$d")"
+  [[ $s2 != "$s1" && ! -e "$s1" ]] || {
+    printf '        the new run did not prune the old snapshot\n'
+    return 1
+  }
+  [[ ! -e "$h/.shippi-retiring/retired" ]] || {
+    printf '        a marked entry inside the retirement directory survived\n'
+    return 1
+  }
+  [[ -f "$h/.shippi-retiring/userdata/file.txt" ]] || {
+    printf '        an unmarked entry inside the retirement directory was deleted\n'
+    return 1
+  }
+  [[ $out == *"skipping unmarked entry in retirement directory"* ]] || {
+    printf '        the unmarked-entry skip was not reported:\n%s\n' "$out"
     return 1
   }
 }
@@ -3667,6 +3809,7 @@ t '--prune counts only completed snapshots'         test_prune_counts_only_compl
 
 printf '\nreview regressions\n'
 t 'bundle paths keep the repo structure'           test_bundle_paths_preserve_structure
+t 'a repo named repos.txt does not block inventory' test_repo_named_repos_txt_does_not_block_inventory
 t 'a concurrent run cannot prune an active snapshot' test_concurrent_run_cannot_prune_an_active_snapshot
 t 'a glob-character destination is excluded'       test_dest_with_glob_chars_is_excluded
 t 'a literal-backslash destination is excluded'    test_dest_with_literal_backslash_is_excluded
@@ -3729,6 +3872,8 @@ t 'volume inspect keeps an empty field'                 test_volume_inspect_empt
 t 'repo discovery failure reports repos failed'         test_repo_discovery_failure_marks_repos_failed
 t 'checksums are hashed in bounded batches'             test_checksums_hash_in_bounded_batches
 t 'plain retiring-like dir survives retirement retry'  test_plain_retiring_like_dir_survives_while_retirement_retried
+t 'unowned retirement directory is refused and preserved' test_unowned_retiring_dir_is_preserved
+t 'owned retirement directory keeps unmarked entries'   test_marked_retirement_dir_preserves_unmarked_entries
 t 'reserved retiring label is rejected; daily label prunes' test_label_retiring_namespace_rejected_and_daily_prunes
 t 'post-write setup failure exits 3'                    test_post_write_setup_failure_exits_3
 t 'archive index platforms override the probe key'      test_archive_platform_inventory_keys_name

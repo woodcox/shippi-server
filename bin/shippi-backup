@@ -908,7 +908,7 @@ docker_component() {
       failed=1
     fi
   else
-    printf '[]\n' >"$dir/containers.json"
+    printf '[]\n' >"$dir/containers.json" || failed=1
   fi
 
   volume_q="$(docker volume ls -q 2>/dev/null)" || failed=1
@@ -943,7 +943,7 @@ docker_component() {
       failed=1
     fi
   else
-    printf '[]\n' >"$dir/volumes.json"
+    printf '[]\n' >"$dir/volumes.json" || failed=1
   fi
 
   docker ps -a >"$dir/containers.txt" 2>/dev/null || { : >"$dir/containers.txt"; failed=1; }
@@ -985,6 +985,7 @@ docker_component() {
     safe="${safe//:/_}"
     safe="${safe//@/_}"
     safe="${safe//[^A-Za-z0-9._-]/_}"
+    safe="${safe:0:128}"
     [[ -n $safe ]] || safe="image"
 
     # The filename records a hash of the whole sorted tag set *and* the image's
@@ -1262,17 +1263,18 @@ repos_component() {
     return 0
   fi
 
-  # Each bundle lives at <rel>.bundle, preserving the repo's directory tree
-  # instead of flattening `work/a/b` and `work/a__b` onto the same name. Two
-  # repos must never produce bundle paths where one is the parent directory of
-  # the other (e.g. `a` and `a.bundle/x`), so detect that before writing.
+  # Each bundle lives at bundles/<rel>.bundle, preserving the repo's directory
+  # tree instead of flattening `work/a/b` and `work/a__b` onto the same name and
+  # keeping bundles out of the repos.txt inventory's namespace. Two repos must
+  # never produce bundle paths where one is the parent directory of the other
+  # (e.g. `a` and `a.bundle/x`), so detect that before writing.
   for repo in "${repos[@]}"; do
     rel="${repo#"$HOME_ABS"/}"
     if [[ $rel == "$repo" || -z $rel ]]; then
       rel="HOME"
     fi
     rels+=("$rel")
-    bundles+=("$outdir/$rel.bundle")
+    bundles+=("$outdir/bundles/$rel.bundle")
   done
   for (( i = 0; i < ${#bundles[@]}; i++ )); do
     for (( j = i + 1; j < ${#bundles[@]}; j++ )); do
@@ -1359,7 +1361,7 @@ repos_component() {
     dirty="$(git -C "$repo" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
     {
       printf 'path: %s\n' "$rel"
-      printf '  bundle: %s\n' "$rel.bundle"
+      printf '  bundle: %s\n' "bundles/$rel.bundle"
       printf '  branch: %s\n' "$branch"
       printf '  head: %s\n' "$head"
       printf '  uncommitted: %s change(s) (uncommitted work is only in home/)\n\n' "$dirty"
@@ -1589,10 +1591,16 @@ prune_snapshots() {
   # Finish any retirement an earlier interrupted prune left behind. Retired
   # victims live inside a tool-owned state directory, so only entries inside
   # that directory are ever removed; sibling entries named .shippi-retiring-*
-  # in the host directory are left alone.
+  # in the host directory are left alone. The directory must carry our owner
+  # marker before its contents are swept, so a pre-existing plain directory at
+  # the reserved path is never adopted and emptied.
   if [[ -e $retiring || -L $retiring ]]; then
     if [[ ! -d $retiring || -L $retiring ]]; then
       warn "refusing to use retirement directory $retiring: not a plain directory"
+      rc=1
+    elif [[ ! -f "$retiring/.shippi-retiring-owner" ||
+            -L "$retiring/.shippi-retiring-owner" ]]; then
+      warn "refusing to use retirement directory $retiring: not created by shippi-backup"
       rc=1
     else
       if shopt -q nullglob; then
@@ -1606,6 +1614,9 @@ prune_snapshots() {
       (( nullglob_was_set )) || shopt -u nullglob
       (( dotglob_was_set )) || shopt -u dotglob
       for d in "${retired[@]}"; do
+        if [[ $d == "$retiring/.shippi-retiring-owner" ]]; then
+          continue
+        fi
         [[ -d $d && ! -L $d ]] || continue
         case "$d" in
           "$BACKUP_ROOT"/*) ;;
@@ -1615,6 +1626,13 @@ prune_snapshots() {
             continue
             ;;
         esac
+        # Only snapshots are ours to delete. An unmarked entry is user data
+        # that happens to sit inside the retirement directory, so preserve it
+        # without treating the skip as an error.
+        if [[ ! -f "$d/.shippi-snapshot" || -L "$d/.shippi-snapshot" ]]; then
+          warn "skipping unmarked entry in retirement directory: $d"
+          continue
+        fi
         if ! rm -rf -- "$d"; then
           warn "could not remove retired snapshot $d"
           rc=1
@@ -1644,9 +1662,19 @@ prune_snapshots() {
         # is not ours must survive even if it appeared in the list.
         if [[ -f "$snap/.shippi-snapshot" ]]; then
           base="${snap##*/}"
-          if ! mkdir -m 700 -- "$retiring" 2>/dev/null &&
-             [[ ! -d $retiring || -L $retiring ]]; then
+          if mkdir -m 700 -- "$retiring" 2>/dev/null; then
+            if ! : >"$retiring/.shippi-retiring-owner"; then
+              warn "could not write ownership marker in $retiring"
+              rc=1
+              continue
+            fi
+          elif [[ ! -d $retiring || -L $retiring ]]; then
             warn "could not create retirement directory $retiring"
+            rc=1
+            continue
+          elif [[ ! -f "$retiring/.shippi-retiring-owner" ||
+                  -L "$retiring/.shippi-retiring-owner" ]]; then
+            warn "refusing to use retirement directory $retiring: not created by shippi-backup"
             rc=1
             continue
           fi

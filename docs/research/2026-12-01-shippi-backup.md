@@ -32,7 +32,7 @@ uncached helper image with `docker run`.
     docker/disk.txt                          # docker system df
     docker/network.txt                       # docker network ls
     docker/info.txt                          # docker info summary
-    repos/<relpath>.bundle                   # git bundle --all
+    repos/bundles/<relpath>.bundle           # git bundle --all
     repos/repos.txt                          # path, branch, HEAD, uncommitted count
     system/host.txt
     system/os-release.txt
@@ -96,10 +96,11 @@ One bad image does not lose the home snapshot.
 - **Docker metadata.** Container inspection, the container list, volume list,
   disk usage, network list and the `docker info` summary are always written.
 - **Git repositories.** Every repository under `$HOME` becomes a full-history
-  bundle at `repos/<relpath>.bundle` and is verified with `git bundle verify`
-  while the repo is still on the box, then cloned into a disposable bare
-  repository to check that it can stand alone. The clone catches missing
-  boundary objects that `git bundle verify` does not. Both working-tree
+  bundle at `repos/bundles/<relpath>.bundle` and is verified with
+  `git bundle verify` while the repo is still on the box, then cloned into a
+  disposable bare repository to check that it can stand alone. The clone
+  catches missing boundary objects that `git bundle verify` does not. Both
+  working-tree
   repositories (with a `.git` entry) and bare repositories (for example
   `$HOME/project.git`) are discovered, using the same cache and destination
   exclusions. Bundle creation runs with `GIT_NO_LAZY_FETCH=1` so a partial
@@ -182,13 +183,18 @@ snapshots for this host and deletes older completed ones. Incomplete snapshots
 do not count toward N and are removed during pruning: they are neither valid
 restore points nor reuse sources. Before removing a victim's contents, pruning
 retires it by renaming it into a tool-owned `.shippi-retiring/` directory under
-the host directory (created with mode 700), outside the eligible snapshot
+the host directory (created with mode 700 and marked with an empty
+`.shippi-retiring-owner` file), outside the eligible snapshot
 namespace, so an interrupted deletion cannot leave a damaged directory that
 counts as a retained completed snapshot; the next prune retries removing entries
-inside `.shippi-retiring/` and never touches plain `.shippi-retiring-*` entries
-in the host directory. If pruning cannot enumerate snapshots or remove a victim,
-the run keeps the newly published `latest` and completed snapshot but exits
-non-zero so the next run can retry retention. `latest` points at the newest
+inside `.shippi-retiring/` only when that directory carries the owner marker,
+deletes only entries that themselves carry `.shippi-snapshot`, and never touches
+plain `.shippi-retiring-*` entries in the host directory. A pre-existing
+`.shippi-retiring/` without the owner marker is refused rather than adopted, and
+unmarked entries inside an owned retirement directory are preserved. If pruning
+cannot enumerate snapshots or remove a victim, the run keeps the newly published
+`latest` and completed snapshot but exits non-zero so the next run can retry
+retention. `latest` points at the newest
 snapshot that completed; a run with a `FAILED` component leaves it on the
 previous clean snapshot. Such a run does not prune at all either: the older
 snapshots may still be the only complete copy, and deleting them next to a
@@ -340,13 +346,16 @@ bare repository. Everything below also works directly with `rsync`, `gzip`,
    to another filesystem first; the drive it came from is the simplest place.
 
    ```bash
-   rsync -aHAX --numeric-ids --delete "$snap/home/" "$HOME/"
+   rsync -aHAX --numeric-ids --checksum --delete "$snap/home/" "$HOME/"
    ```
+
+   `--checksum` compares file contents rather than size and mtime, so a
+   same-size same-mtime file with different bytes is still restored.
 
    If the snapshot cannot be moved, run the fallback **without `--delete`**:
 
    ```bash
-   rsync -aHAX --numeric-ids "$snap/home/" "$HOME/"
+   rsync -aHAX --numeric-ids --checksum "$snap/home/" "$HOME/"
    ```
 
    Omitting `--delete` only keeps paths that are absent from the snapshot; it
@@ -354,9 +363,9 @@ bare repository. Everything below also works directly with `rsync`, `gzip`,
    older copy. It does not preserve a newer target file at a path the snapshot
    also contains. If the destination may hold newer work, restore into a
    separate directory first and compare before copying (for example
-   `rsync -aHAX --numeric-ids "$snap/home/" /mnt/restore-home/`, then
+   `rsync -aHAX --numeric-ids --checksum "$snap/home/" /mnt/restore-home/`, then
    `diff -ru` against `$HOME`), or preview an in-place merge with
-   `rsync -aHAX --numeric-ids --itemize-changes -n "$snap/home/" "$HOME/"`
+   `rsync -aHAX --numeric-ids --checksum --itemize-changes -n "$snap/home/" "$HOME/"`
    and review which existing files would be overwritten. Keep `--delete` out of
    this in-home preview and merge: `--exclude=/backups` protects only that one
    path, and a snapshot under a custom destination such as `$HOME/archives` is a
@@ -426,7 +435,7 @@ bare repository. Everything below also works directly with `rsync`, `gzip`,
 
    ```bash
    cd "$HOME/work"
-   git clone "$snap/repos/work/myrepo.bundle" myrepo-from-backup
+   git clone "$snap/repos/bundles/work/myrepo.bundle" myrepo-from-backup
    cd myrepo-from-backup
    git remote set-url origin <the real remote>
    ```

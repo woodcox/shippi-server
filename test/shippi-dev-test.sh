@@ -13,6 +13,12 @@
 
 set -uo pipefail
 
+# Clear an inherited prefix: bin/shippi-dev falls back to
+# $DEVCONTAINER_PREFIX/bin/devcontainer, so a real installation on the host
+# would be picked up by the "CLI missing everywhere" cases instead of the
+# sandbox fake, and the real CLI would run against the sandbox HOME.
+unset DEVCONTAINER_PREFIX
+
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT_BIN_PATH="$TEST_DIR/bin/shippi-dev"
 PASS=0

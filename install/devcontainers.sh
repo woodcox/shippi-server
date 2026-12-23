@@ -57,6 +57,8 @@ _devcontainer_cli_latest_version() {
 _devcontainer_cli_action() {
   local installed="$1"
   local latest="$2"
+  local installed_core="${installed%%-*}"
+  local latest_core="${latest%%-*}"
 
   if [ -z "$latest" ]; then
     # Nothing to pin to: refreshing would install an unknown version, so an
@@ -66,6 +68,14 @@ _devcontainer_cli_action() {
   elif [ -z "$installed" ]; then
     echo "install"
   elif [ "$installed" = "$latest" ]; then
+    echo "skip"
+  elif [ "$installed_core" = "$latest_core" ] && [ "$installed" != "$installed_core" ] && [ "$latest" = "$latest_core" ]; then
+    # Same core, installed prerelease vs stable: semver says the prerelease is
+    # older, but sort -V ranks it above the plain version, so update directly.
+    echo "update"
+  elif [ "$installed_core" = "$latest_core" ] && [ "$installed" = "$installed_core" ] && [ "$latest" != "$latest_core" ]; then
+    # Same core, installed stable vs only a prerelease: never downgrade to a
+    # prerelease just because sort -V would call it newer.
     echo "skip"
   elif [ "$(printf '%s\n%s\n' "$installed" "$latest" | sort -V | tail -n 1)" = "$installed" ]; then
     # Installed is ahead of the published latest - a pinned build, a dist-tag

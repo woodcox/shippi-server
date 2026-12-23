@@ -420,11 +420,13 @@ check "update when older"        '[[ $(policy "0.90.0" "0.91.0") == update ]]'
 check "skip when version unknown" '[[ $(policy "0.91.0" "") == skip ]]'
 check "skip when installed ahead" '[[ $(policy "0.92.0" "0.91.0") == skip ]]'
 check "update across minor steps" '[[ $(policy "0.9.9" "0.10.0") == update ]]'
+check "update prerelease to stable" '[[ $(policy "0.91.0-pre" "0.91.0") == update ]]'
+check "skip stable to prerelease" '[[ $(policy "0.91.0" "0.91.0-pre") == skip ]]'
 
 echo "=== T14: wiring ==="
 check "installer sources the module"        'grep -q "install/devcontainers.sh" "$TEST_DIR/install.sh"'
 check "installer runs the optional step"    'grep -q "install_optional_devcontainer_cli" "$TEST_DIR/install.sh"'
-check "shell envs puts it on PATH"          'grep -qx "export PATH=\"\$HOME/.devcontainers/bin:\$PATH\"" "$TEST_DIR/config/shell/envs"'
+check "shell envs puts it on PATH"          'grep -qx "export PATH=\"\${DEVCONTAINER_PREFIX:-\$HOME/.devcontainers}/bin:\$PATH\"" "$TEST_DIR/config/shell/envs"'
 
 echo "=== T15: a stalled upstream installer is killed by the deadline ==="
 H="$(fresh t15)"

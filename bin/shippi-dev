@@ -63,6 +63,25 @@ resolve_devcontainer() {
   printf '%s\n' "$found"
 }
 
+# Whether a folder name can be written into the cosmetic "name" field as-is.
+# Only printable ASCII other than a quote or backslash qualifies: control
+# characters, quotes and backslashes would need JSON escaping, and a byte
+# outside ASCII could be invalid UTF-8, which makes the whole file invalid
+# JSON. The field is cosmetic, so omitting it costs nothing.
+_config_name_is_safe() {
+  local LC_ALL=C
+  local name="$1" i ch
+
+  for ((i = 0; i < ${#name}; i++)); do
+    ch="${name:i:1}"
+    case "$ch" in
+      '"' | '\\') return 1 ;;
+      [![:print:]]) return 1 ;;
+    esac
+  done
+  return 0
+}
+
 # Write the starter config. Refusing to guess is deliberate: silently adding a
 # file to someone's repo is worse than stopping, so the prompt (or --yes) has
 # to be explicit.
@@ -80,14 +99,12 @@ write_config() {
 
   # The folder name, not ${localWorkspaceFolderBasename}: the CLI substitutes
   # that variable, but Fresh reads the raw file for its status line and would
-  # show the literal text. A name with a quote, a backslash or a control
-  # character is left out rather than escaped: the field is cosmetic, and
-  # omitting it keeps the file valid JSON with no escaping step that could
-  # miss a character.
-  case "${dir##*/}" in
-    *[[:cntrl:]\"\\]*) ;;
-    *) name="${dir##*/}" ;;
-  esac
+  # show the literal text. A name that is not safe printable ASCII is left out
+  # rather than escaped: the field is cosmetic, and omitting it keeps the file
+  # valid JSON with no escaping step that could miss a character.
+  if _config_name_is_safe "${dir##*/}"; then
+    name="${dir##*/}"
+  fi
 
   mkdir -p "$dir/.devcontainer"
   # JSONC: the CLI and Fresh both accept comments here. The base image is the

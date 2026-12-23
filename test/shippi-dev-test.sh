@@ -263,6 +263,14 @@ check "still valid JSONC"      'grep -v "^[[:space:]]*//" "$P/.devcontainer/devc
 check "no name key"            '! grep -q "\"name\":" "$P/.devcontainer/devcontainer.json"'
 check "no raw control byte"    '! grep -qP "[\x00-\x08\x0b-\x1f]" "$P/.devcontainer/devcontainer.json" 2>/dev/null'
 
+echo "=== T5e: a name with an invalid UTF-8 byte is left out, not written raw ==="
+H="$(new_home t5e)"
+P="$(new_project $'t5e bad\xffname')"
+run "$H" --yes "$P"
+check "exit zero"              '[[ $RC -eq 0 ]]'
+check "still valid JSONC"      'grep -v "^[[:space:]]*//" "$P/.devcontainer/devcontainer.json" | jq -e . >/dev/null'
+check "no name key"            '! grep -q "\"name\":" "$P/.devcontainer/devcontainer.json"'
+
 echo "=== T6: existing config, no --yes, no gum -> starts without asking ==="
 H="$(new_home t6)"
 P="$(new_project t6 devcontainer)"

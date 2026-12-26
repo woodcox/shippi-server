@@ -1,0 +1,2221 @@
+#!/usr/bin/env bash
+#
+# shippi-backup - back this box up to an external drive.
+#
+# What it takes: a whole-$HOME rsync mirror, every Docker image plus the
+# container/volume metadata, every git repo as a portable bundle, and a small
+# system manifest. No sudo and no daemon: the same user that owns the data can
+# run it, because nothing here needs root and asking for a password in the
+# middle of a long copy is how a backup gets abandoned.
+#
+# The safety rules are the point:
+#   * Nothing is written or deleted outside <dest>/shippi-backup/.
+#   * A destination on the same filesystem as / is refused unless
+#     --allow-unmounted is passed. An unmounted USB path silently becomes a
+#     directory on the root filesystem, and the backup then fills the disk the
+#     box needs to run.
+#   * /, /boot*, /proc, /sys and any ancestor of $HOME are refused outright;
+#     a destination inside $HOME is allowed with a warning and excluded from
+#     the home snapshot.
+#   * Snapshots are never overwritten. A repeated run creates a new snapshot
+#     whose unchanged files are hardlinked to the previous one.
+set -euo pipefail
+
+VERSION="1.0.0"
+TOOL="shippi-backup"
+PROG="$(basename -- "$0")"
+
+# `git status` can refresh the index as an optional write. The backup must not
+# write outside <dest>/shippi-backup/, so ask git to skip optional locks.
+export GIT_OPTIONAL_LOCKS=0
+# Reading a partial clone can lazily fetch missing objects into its object
+# store. This must not write into $HOME, so tell Git versions that support the
+# control to fail on missing objects instead. Older Git ignores the variable.
+export GIT_NO_LAZY_FETCH=1
+# An inherited GIT_DIR overrides `git -C`, so bundle, verify or rev-parse would
+# read the wrong repository; drop every git location override for this shell.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
+  GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX
+
+MODE="backup"
+DEST="${SHIPPI_BACKUP_DEST:-}"
+LABEL=""
+# 0 means "never delete": a backup tool should not throw away history until the
+# user asks for it.
+KEEP="${SHIPPI_BACKUP_KEEP:-0}"
+VERIFY_DIR=""
+ALLOW_UNMOUNTED=0
+FAST=0
+DRY_RUN=0
+ASSUME_YES=0
+WITH_VOLUMES=0
+HELPER_IMAGE="${SHIPPI_BACKUP_HELPER_IMAGE:-alpine:3}"
+
+STARTED="$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || date)"
+FINISHED=""
+WORK_TMP=""
+DEST_ABS=""
+HOME_ABS=""
+DEST_INSIDE_HOME=0
+FREE_BYTES=0
+EST_BYTES=0
+BACKUP_ROOT=""
+HOST_NAME=""
+HOST_DISPLAY=""
+HOST_DIR=""
+SNAP_NAME=""
+SNAP_DIR=""
+PREV_SNAPSHOT=""
+LOCK_FD=""
+LOCK_DIR=""
+HOME_FILE_COUNT="unknown"
+HOME_BYTES="unknown"
+
+# Per-component status strings, consumed by MANIFEST.txt. skipped is not a
+# failure; FAILED is.
+declare -A STATUS=()
+WARNINGS=()
+
+# Home-relative cache trees that never belong in a backup: large, regenerable,
+# and the reason a whole-$HOME mirror is affordable. One list feeds all three
+# consumers (the rsync exclude file, the find prune expressions and the case
+# guard in find_home_repos); a new cache is added here, not in three places.
+HOME_CACHE_PATHS=(
+  .cache
+  .npm/_cacache
+  go/pkg/mod
+  .hermes/cache
+  .local/share/Trash
+  .bun/install/cache
+)
+
+# Snapshot directory names end in this timestamp. Snapshot listing orders on
+# it, so the format and the length it produces are named once.
+SNAP_TS_FORMAT='%Y-%m-%dT%H-%M-%S'
+SNAP_TS_LEN=19
+SNAP_TS_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}$'
+
+usage() {
+  cat <<EOF
+Usage: $PROG [options]
+
+Back up \$HOME, Docker images and git repos to a mounted drive.
+
+  $PROG                          interactive: pick a mounted drive
+  $PROG --dest /media/user/USB   back up to that drive
+  $PROG --list                   candidate drives, one per line
+  $PROG --dest /mnt/big --prune 3
+  $PROG --verify <snapshot-dir>
+  $PROG --help
+
+Flags:
+  --dest PATH          destination mount point (or SHIPPI_BACKUP_DEST)
+  --list               print candidate drives as path<TAB>fstype<TAB>free
+  --label NAME         prefix the snapshot name with NAME
+  --prune N            keep the N newest snapshots, 0 = never delete (default)
+  --verify DIR         verify an existing snapshot and exit
+  --allow-unmounted    allow a destination on the same filesystem as /
+  --with-volumes       also export Docker volume contents (pulls a helper image)
+  --fast               skip the second rsync verification pass
+  --dry-run            print the plan and write nothing
+  --yes                do not ask; also allows a run when free space looks tight
+  --help               show this help
+
+Environment:
+  SHIPPI_BACKUP_DEST        same as --dest
+  SHIPPI_BACKUP_KEEP        same as --prune
+  SHIPPI_BACKUP_HELPER_IMAGE  image used for --with-volumes (default alpine:3)
+
+Exit codes: 0 fully ok; 1 backup completed but a component failed;
+2 usage or destination error, nothing written;
+3 setup failed after creating host state; no snapshot was produced,
+  partial directory may remain.
+EOF
+}
+
+say() {
+  printf '%s\n' "$*"
+}
+
+warn() {
+  printf '%s: warning: %s\n' "$PROG" "$*" >&2
+}
+
+err() {
+  printf '%s: error: %s\n' "$PROG" "$*" >&2
+}
+
+cleanup() {
+  release_lock
+  if [[ -n ${WORK_TMP:-} && -d ${WORK_TMP:-} ]]; then
+    rm -rf -- "$WORK_TMP"
+  fi
+}
+# Install the exit trap only when executed. A test that sources this file must
+# not get its own EXIT hijacked by a cleanup meant for a backup run.
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  trap cleanup EXIT
+fi
+
+# ---------------------------------------------------------------------------
+# Argument handling
+# ---------------------------------------------------------------------------
+
+parse_args() {
+  while (( $# )); do
+    case "$1" in
+      --dest)
+        [[ $# -ge 2 ]] || { err "--dest needs a path"; usage >&2; exit 2; }
+        DEST="$2"
+        shift 2
+        ;;
+      --dest=*)
+        DEST="${1#*=}"
+        shift
+        ;;
+      --list)
+        MODE="list"
+        shift
+        ;;
+      --label)
+        [[ $# -ge 2 ]] || { err "--label needs a name"; usage >&2; exit 2; }
+        LABEL="$2"
+        shift 2
+        ;;
+      --label=*)
+        LABEL="${1#*=}"
+        shift
+        ;;
+      --prune)
+        [[ $# -ge 2 ]] || { err "--prune needs a number"; usage >&2; exit 2; }
+        KEEP="$2"
+        shift 2
+        ;;
+      --prune=*)
+        KEEP="${1#*=}"
+        shift
+        ;;
+      --verify)
+        [[ $# -ge 2 ]] || { err "--verify needs a snapshot directory"; usage >&2; exit 2; }
+        MODE="verify"
+        VERIFY_DIR="$2"
+        shift 2
+        ;;
+      --verify=*)
+        MODE="verify"
+        VERIFY_DIR="${1#*=}"
+        shift
+        ;;
+      --allow-unmounted)
+        ALLOW_UNMOUNTED=1
+        shift
+        ;;
+      --with-volumes)
+        WITH_VOLUMES=1
+        shift
+        ;;
+      --fast)
+        FAST=1
+        shift
+        ;;
+      --dry-run)
+        DRY_RUN=1
+        shift
+        ;;
+      --yes)
+        ASSUME_YES=1
+        shift
+        ;;
+      --help|-h)
+        MODE="help"
+        shift
+        ;;
+      *)
+        err "unknown option: $1"
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
+
+  # A label is a filename prefix in the end, so only filename characters may
+  # survive.
+  LABEL="${LABEL//[^A-Za-z0-9._-]/_}"
+  if [[ $LABEL == .shippi-retiring* ]]; then
+    err "--label must not start with .shippi-retiring (reserved for retirement state)"
+    usage >&2
+    exit 2
+  fi
+
+  [[ $KEEP =~ ^[0-9]+$ ]] || {
+    err "--prune/SHIPPI_BACKUP_KEEP must be a non-negative integer"
+    usage >&2
+    exit 2
+  }
+  # Leading zeros do not change the value, so judge the limit on the canonical
+  # digits: `--prune 00000000000000000001` is 1, not an oversized 20-digit
+  # number. Keep a single 0 for an all-zero input.
+  local leading_zeros
+  leading_zeros="${KEEP%%[!0]*}"
+  if [[ -n $leading_zeros ]]; then
+    KEEP="${KEEP#"$leading_zeros"}"
+    [[ -n $KEEP ]] || KEEP="0"
+  fi
+  # Bash arithmetic is signed 64-bit, so a value past 9223372036854775807
+  # wraps instead of erroring: --prune 18446744073709551617 (2^64+1) comes
+  # back as 1 and the prune loop would delete the wrong snapshots. Reject it
+  # before any conversion. KEEP is digit-only here, so a same-length string
+  # compare agrees with a numeric one, and a longer string is always larger.
+  if [[ ${#KEEP} -gt 19 ]] ||
+     [[ ${#KEEP} -eq 19 && $KEEP > 9223372036854775807 ]]; then
+    err "--prune/SHIPPI_BACKUP_KEEP is too large"
+    usage >&2
+    exit 2
+  fi
+  KEEP=$((10#$KEEP))
+}
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+human_bytes() {
+  local b="${1:-0}"
+  if (( b >= 1099511627776 )); then
+    printf '%d.%d TiB' $((b / 1099511627776)) $(((b % 1099511627776) * 10 / 1099511627776))
+  elif (( b >= 1073741824 )); then
+    printf '%d.%d GiB' $((b / 1073741824)) $(((b % 1073741824) * 10 / 1073741824))
+  elif (( b >= 1048576 )); then
+    printf '%d.%d MiB' $((b / 1048576)) $(((b % 1048576) * 10 / 1048576))
+  elif (( b >= 1024 )); then
+    printf '%d.%d KiB' $((b / 1024)) $(((b % 1024) * 10 / 1024))
+  else
+    printf '%d B' "$b"
+  fi
+}
+
+# Decode directly into the named variable: command substitution strips trailing
+# newlines, which would hide a mount path ending in one from the delimiter
+# check in list_candidates.
+decode_mount_field() {
+  printf -v "$1" '%b' "${!1}"
+}
+
+free_bytes() {
+  local path="$1" out
+  out="$(df -B1 --output=avail -- "$path" 2>/dev/null | tail -n 1 | tr -d '[:space:]')" || return 1
+  [[ $out =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$out"
+}
+
+# The filesystem name of an existing path. findmnt resolves the mount that
+# backs a subdirectory; stat -f is the fallback on systems without findmnt.
+# An empty result means "unknown", which callers treat as allowed.
+filesystem_type() {
+  local path="$1" fstype=""
+  if command -v findmnt >/dev/null 2>&1; then
+    fstype="$(findmnt -no FSTYPE --target "$path" 2>/dev/null)" || fstype=""
+  else
+    fstype="$(stat -f -c %T -- "$path" 2>/dev/null)" || fstype=""
+  fi
+  printf '%s\n' "$fstype"
+}
+
+# rsync filter patterns treat `* ? [ ]` as glob syntax (and `\` escapes them),
+# so a path written verbatim into an exclude file can match the wrong directory.
+# Escape those characters before the path is written — but only when a wildcard
+# is present: a pattern with no `*`, `?` or `[` is matched literally, and
+# escaping a literal `\` or `]` there would stop it matching the real directory.
+_rsync_escape() {
+  local s="$1"
+  if [[ $s == *'*'* || $s == *'?'* || $s == *'['* ]]; then
+    s="${s//\\/\\\\}"
+    s="${s//\*/\\*}"
+    s="${s//\?/\\?}"
+    s="${s//\[/\\[}"
+    s="${s//\]/\\]}"
+  fi
+  printf '%s\n' "$s"
+}
+
+# Unlike rsync's literal patterns, find -path always treats a backslash as an
+# escape, even when no wildcard is present. Escape every glob character so a
+# literal cache or destination path cannot prune a glob-matching sibling.
+_find_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\*/\\*}"
+  s="${s//\?/\\?}"
+  s="${s//\[/\\[}"
+  s="${s//\]/\\]}"
+  printf '%s\n' "$s"
+}
+
+nearest_existing() {
+  local p="$1" parent
+  [[ "$p" == /* ]] || p="$(pwd)/$p"
+  while [[ ! -e "$p" ]]; do
+    parent="$(dirname -- "$p")"
+    [[ "$parent" == "$p" ]] && break
+    p="$parent"
+  done
+  printf '%s\n' "$p"
+}
+
+# Resolve a path without command substitution: `$(...)` strips every trailing
+# newline, so a symlink whose target ends in a newline would be validated under
+# the stripped name and then written under the real one. `realpath -z` ends the
+# path with NUL; `read -d ''` consumes that delimiter and leaves every byte of
+# the path itself intact.
+_canonical_path() {
+  local input="$1" value=""
+  local -n _canonical_out="$2"
+  if ! IFS= read -r -d '' value < <(realpath -m -z -- "$input"); then
+    return 1
+  fi
+  _canonical_out="$value"
+  return 0
+}
+
+dir_bytes() {
+  local dir="$1" b
+  if [[ ! -d $dir ]]; then
+    printf '0\n'
+    return 0
+  fi
+  b="$(du -s -B1 -- "$dir" 2>/dev/null | awk '{print $1}' | head -n 1)" || b=0
+  [[ $b =~ ^[0-9]+$ ]] || b=0
+  printf '%s\n' "$b"
+}
+
+# Candidate drives come from the live mount table, not from a guess about
+# /media. Empty output is a valid answer.
+list_candidates() {
+  local mounts="${1:-/proc/mounts}"
+  local dev mnt fstype rest free
+  local -a rows=()
+  while read -r dev mnt fstype rest; do
+    decode_mount_field mnt
+    # Candidate rows are tab/newline delimited and the picker splits the path
+    # with `cut -f1`, so a mount point containing either delimiter would be
+    # truncated before validation. Skip it instead of offering a wrong path.
+    if [[ $mnt == *$'\t'* || $mnt == *$'\n'* || $mnt == *$'\r'* ]]; then
+      warn "ignoring mount point with a tab or newline in its path"
+      continue
+    fi
+    case "$fstype" in
+      ext4|ext2|ext3|ntfs|ntfs3|xfs|btrfs|f2fs) ;;
+      *) continue ;;
+    esac
+    case "$mnt" in
+      /|/boot*|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run/lock*|/var/lib/docker|/var/lib/docker/*|/snap|/snap/*)
+        continue
+        ;;
+    esac
+    free="$(free_bytes "$mnt")" || continue
+    rows+=("$(printf '%s\t%s\t%s' "$mnt" "$fstype" "$free")")
+  done < "$mounts"
+  if (( ${#rows[@]} )); then
+    printf '%s\n' "${rows[@]}" | sort
+  fi
+}
+
+# Snapshot directories for this host, newest first. The name ends in the
+# timestamp, so a --label prefix does not disturb the order; a directory whose
+# tail does not look like one is skipped (and warned about) rather than sorted
+# on nonsense, which would otherwise silently corrupt --prune. Directory
+# enumeration errors propagate instead of looking like an empty host.
+_list_snapshots_desc_into() {
+  local hostdir="$1" d base key record tmp_file
+  local -n _snaps_out="$2"
+  local -a entries=() pairs=() result=()
+  local find_rc=0 saw_status=0 walk_rc=0
+  local sentinel="__shippi_list_snapshots_status__"
+  _snaps_out=()
+  [[ -d $hostdir ]] || return 0
+  if [[ -n ${WORK_TMP:-} ]]; then
+    tmp_file="$(mktemp "$WORK_TMP/shippi-snapshots.XXXXXX")" || return 1
+    if ! find "$hostdir" -mindepth 1 -maxdepth 1 -type d -print0 >"$tmp_file" 2>/dev/null; then
+      rm -f -- "$tmp_file"
+      return 1
+    fi
+    mapfile -d '' -t entries <"$tmp_file" || {
+      rm -f -- "$tmp_file"
+      return 1
+    }
+    rm -f -- "$tmp_file" || return 1
+  else
+    # Read-only enumeration (for example a repeat --dry-run) must not create a
+    # scratch file, but find's exit status still has to propagate. Print a
+    # NUL-framed status record after the traversal so a failure cannot look
+    # like an empty host directory.
+    while IFS= read -r -d '' record; do
+      if [[ $record == "$sentinel:"* ]]; then
+        find_rc="${record#"$sentinel:"}"
+        saw_status=1
+        continue
+      fi
+      entries+=("$record")
+    done < <(
+      walk_rc=0
+      find "$hostdir" -mindepth 1 -maxdepth 1 -type d -print0 2>/dev/null || walk_rc=$?
+      printf '%s:%d\0' "$sentinel" "$walk_rc"
+    )
+    (( saw_status == 1 && find_rc == 0 )) || return 1
+  fi
+  for d in "${entries[@]}"; do
+    base="${d##*/}"
+    # Old-style retirement names are not eligible snapshots.
+    if [[ $base == .shippi-retiring-* ]]; then
+      continue
+    fi
+    [[ -f "$d/.shippi-snapshot" ]] || continue
+    key="${base: -SNAP_TS_LEN}"
+    if [[ ! $key =~ $SNAP_TS_RE ]]; then
+      warn "ignoring snapshot directory with unexpected name: $base"
+      continue
+    fi
+    pairs+=("$(printf '%s\t%s' "$key" "$d")")
+  done
+  if (( ${#pairs[@]} )); then
+    mapfile -t result < <(printf '%s\n' "${pairs[@]}" | sort -t$'\t' -k1,1r -k2,2r | cut -f2-)
+    _snaps_out=("${result[@]}")
+  fi
+  return 0
+}
+
+status_ok() {
+  STATUS["$1"]="ok"
+}
+
+status_skip() {
+  STATUS["$1"]="skipped: $2"
+}
+
+status_fail() {
+  STATUS["$1"]="FAILED: $2"
+}
+
+# ---------------------------------------------------------------------------
+# Destination selection and safety checks
+# ---------------------------------------------------------------------------
+
+choose_destination() {
+  local candidates chosen
+  candidates="$(list_candidates)"
+  if [[ -z $candidates ]]; then
+    err "no candidate drives found; pass --dest PATH"
+    return 1
+  fi
+  if ! command -v gum >/dev/null 2>&1; then
+    err "gum is required to pick a drive interactively; pass --dest PATH"
+    printf '%s\n' "$candidates" >&2
+    return 1
+  fi
+  chosen="$(printf '%s\n' "$candidates" | cut -f1 | gum choose --header "Choose a backup drive")" || return 1
+  [[ -n $chosen ]] || return 1
+  DEST="$chosen"
+  return 0
+}
+
+validate_destination() {
+  local dest="$1" anchor dest_dev root_dev dest_fsid root_fsid fstype
+
+  [[ -n $dest ]] || {
+    err "no destination given"
+    return 1
+  }
+
+  # A newline (or carriage return) cannot be part of a path we write safely.
+  # Command substitution strips every *trailing* newline from realpath's output,
+  # so a destination ending in one would be validated as one directory and then
+  # written as another; an *embedded* newline would split the path across the
+  # snapshot listing. Reject the raw argument here, where the trailing
+  # delimiter is still present in the variable.
+  if [[ $dest == *$'\n'* || $dest == *$'\r'* ]]; then
+    err "refusing destination: path contains a newline or carriage return"
+    return 1
+  fi
+
+  _canonical_path "$dest" DEST_ABS || {
+    err "could not resolve destination: $dest"
+    return 1
+  }
+  # A symlinked component can resolve to a path with an embedded or trailing
+  # newline that was not present in the argument checked above; the NUL-framed
+  # read above preserves a trailing one so this check sees it.
+  if [[ $DEST_ABS == *$'\n'* || $DEST_ABS == *$'\r'* ]]; then
+    err "refusing destination $DEST_ABS: path contains a newline or carriage return"
+    return 1
+  fi
+  _canonical_path "$HOME" HOME_ABS || {
+    err "could not resolve \$HOME: $HOME"
+    return 1
+  }
+
+  case "$DEST_ABS" in
+    /|/boot|/boot/*|/proc|/proc/*|/sys|/sys/*)
+      err "refusing destination $DEST_ABS"
+      return 1
+      ;;
+  esac
+
+  # An ancestor includes $HOME itself: copying a home into itself is not a
+  # backup, and pruning there is one path mistake away from deleting data.
+  if [[ $HOME_ABS == "$DEST_ABS" || $HOME_ABS == "$DEST_ABS"/* ]]; then
+    err "refusing destination $DEST_ABS: it is an ancestor of \$HOME ($HOME_ABS)"
+    return 1
+  fi
+
+  if [[ $DEST_ABS == "$HOME_ABS"/* ]]; then
+    DEST_INSIDE_HOME=1
+    warn "destination is inside \$HOME; it will be excluded from the home snapshot"
+  else
+    DEST_INSIDE_HOME=0
+  fi
+
+  anchor="$(nearest_existing "$DEST_ABS")"
+  # vfat/exFAT cannot store symlinks, and a $HOME almost always contains some
+  # (toolchain and config links). The home copy would fail only after hours, so
+  # refuse these before anything is written. stat -f names vfat "msdos", so
+  # both spellings appear. Unknown filesystems are allowed.
+  fstype="$(filesystem_type "$anchor")"
+  case "$fstype" in
+    vfat|msdos|exfat)
+      err "refusing destination $DEST_ABS: filesystem $fstype cannot store symlinks"
+      return 1
+      ;;
+  esac
+  dest_dev="$(stat -c %d -- "$anchor" 2>/dev/null)" || {
+    err "cannot stat destination anchor $anchor"
+    return 1
+  }
+  root_dev="$(stat -c %d -- / 2>/dev/null)" || {
+    err "cannot stat /"
+    return 1
+  }
+  # Btrfs gives each subvolume a distinct st_dev even when it shares the root
+  # filesystem's storage, so device IDs alone would accept another subvolume
+  # of /. The statfs filesystem ID is shared by those subvolumes but differs
+  # for a separately mounted backup filesystem; refuse on either match.
+  dest_fsid="$(stat -f -c %i -- "$anchor" 2>/dev/null)" || {
+    err "cannot stat filesystem for destination anchor $anchor"
+    return 1
+  }
+  root_fsid="$(stat -f -c %i -- / 2>/dev/null)" || {
+    err "cannot stat filesystem for /"
+    return 1
+  }
+  if [[ $ALLOW_UNMOUNTED -eq 0 &&
+        ( $dest_dev == "$root_dev" || $dest_fsid == "$root_fsid" ) ]]; then
+    err "destination $DEST_ABS is on the same filesystem as / (drive not mounted?)"
+    err "mount the drive, or pass --allow-unmounted if this is intentional"
+    return 1
+  fi
+
+  FREE_BYTES="$(free_bytes "$anchor")" || {
+    err "cannot determine free space for $anchor"
+    return 1
+  }
+  if (( FREE_BYTES < 1073741824 )); then
+    err "destination has less than 1 GiB free ($(human_bytes "$FREE_BYTES"))"
+    return 1
+  fi
+
+  return 0
+}
+
+check_source_space() {
+  local est answer
+  local -a du_args=(-s -B1)
+  # When the destination is inside $HOME, `du` would otherwise count the
+  # previous backup as source data and demand far more space than the copy
+  # needs.
+  if (( DEST_INSIDE_HOME )); then
+    du_args+=(--exclude="$DEST_ABS")
+  fi
+  # `du` measures a symlink argument rather than its target, so a symlinked
+  # $HOME would be counted as a few bytes and the source estimate would be far
+  # too low. Measure the resolved path instead.
+  est="$(du "${du_args[@]}" -- "$HOME_ABS" 2>/dev/null | awk '{print $1}' | head -n 1)" || est=0
+  [[ $est =~ ^[0-9]+$ ]] || est=0
+  EST_BYTES="$est"
+
+  if (( EST_BYTES > 0 && FREE_BYTES < EST_BYTES )); then
+    warn "estimated source size $(human_bytes "$EST_BYTES") exceeds free space $(human_bytes "$FREE_BYTES")"
+    if (( ASSUME_YES )); then
+      return 0
+    fi
+    if [[ ! -t 0 ]]; then
+      err "not enough free space and stdin is not a TTY; re-run with --yes to proceed"
+      return 1
+    fi
+    if ! command -v gum >/dev/null 2>&1; then
+      err "gum is required to confirm interactively; install gum or re-run with --yes"
+      return 1
+    fi
+    gum confirm "Continue even though the drive may fill up?" || return 1
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Components
+# ---------------------------------------------------------------------------
+
+home_component() {
+  local dest="$SNAP_DIR/home"
+  local exclude="$WORK_TMP/home-exclude.txt"
+  local log="$WORK_TMP/home-rsync.log"
+  local verify_log="$WORK_TMP/home-verify.log"
+  local rel rel_esc
+
+  # The destination-inside-HOME exclusion goes into an rsync filter file,
+  # where `* ? [ ]` are pattern syntax. Escape them so a destination like
+  # `$HOME/backup[1]` excludes the real directory rather than `backup1`, which
+  # would otherwise fall inside its own source tree and be copied recursively.
+  # A newline or carriage return cannot be represented in a filter line at
+  # all, so refuse it before anything is written.
+  if (( DEST_INSIDE_HOME )); then
+    rel="${DEST_ABS#"$HOME_ABS"/}"
+    rel="${rel%/}"
+    if [[ $rel == *$'\n'* || $rel == *$'\r'* ]]; then
+      status_fail home "destination inside \$HOME has a newline/carriage return in its path; rsync cannot exclude it"
+      return 1
+    fi
+    rel_esc="$(_rsync_escape "$rel")"
+  fi
+
+  if ! mkdir -p -- "$dest" 2>/dev/null; then
+    status_fail home "could not create $dest"
+    return 1
+  fi
+
+  {
+    printf '%s\n' '# Generated by shippi-backup. Patterns are relative to $HOME.'
+    for rel in "${HOME_CACHE_PATHS[@]}"; do
+      printf '/%s/\n' "$rel"
+    done
+    printf '%s\n' '**/node_modules/'
+    printf '%s\n' 'lost+found/'
+    printf '%s\n' '*.sock'
+    printf '%s\n' '*.tmp'
+    if (( DEST_INSIDE_HOME )); then
+      printf '/%s/\n' "$rel_esc"
+      printf '/%s\n' "$rel_esc"
+    fi
+  } >"$exclude" || {
+    status_fail home "could not write the rsync exclude file"
+    return 1
+  }
+
+  # --checksum makes rsync read and compare file contents rather than trusting
+  # size plus mtime, so a file changed without either changing cannot be
+  # hardlinked from the previous snapshot with its stale bytes. It also applies
+  # to the verification dry-run, which compares source bytes against the copy.
+  local -a base=(rsync -aHAX --numeric-ids --delete --partial --checksum --exclude-from="$exclude")
+  local -a copy_args=("${base[@]}" --stats)
+  local -a verify_args=("${base[@]}" --dry-run --itemize-changes --link-dest="$dest")
+
+  if [[ -n $PREV_SNAPSHOT && -d "$PREV_SNAPSHOT/home" ]]; then
+    copy_args+=(--link-dest="$PREV_SNAPSHOT/home")
+  fi
+
+  if ! "${copy_args[@]}" -- "$HOME/" "$dest/" >"$log" 2>&1; then
+    status_fail home "rsync failed (last lines: $(tail -n 3 "$log" 2>/dev/null | tr '\n' ' '))"
+    return 1
+  fi
+
+  HOME_FILE_COUNT="$(sed -n 's/^Number of files: \([0-9][0-9,]*\).*/\1/p' "$log" | tr -d ',' | head -n 1)"
+  HOME_BYTES="$(sed -n 's/^Total file size: \([0-9][0-9,]*\).*/\1/p' "$log" | tr -d ',' | head -n 1)"
+  [[ -n $HOME_FILE_COUNT ]] || HOME_FILE_COUNT="unknown"
+  [[ -n $HOME_BYTES ]] || HOME_BYTES="unknown"
+
+  if (( ! FAST )); then
+    if ! "${verify_args[@]}" -- "$HOME/" "$dest/" >"$verify_log" 2>&1; then
+      status_fail home "verification rsync failed (last lines: $(tail -n 3 "$verify_log" 2>/dev/null | tr '\n' ' '))"
+      return 1
+    fi
+    if grep -qE '^[<>ch.*][fdLDS]' "$verify_log"; then
+      local n
+      n="$(grep -cE '^[<>ch.*][fdLDS]' "$verify_log" || true)"
+      status_fail home "verification found $n changed path(s) after the copy"
+      return 1
+    fi
+  fi
+
+  status_ok home
+  return 0
+}
+
+# docker save's manifest.json is a single-line JSON array of objects. Each
+# object holds only string and string-array fields, and tags, repositories and
+# digests never contain the JSON delimiters, so the array can be split on '}'
+# without splitting a value. Return 0 only when every tag in "$@" sits in the
+# RepoTags of one single entry, i.e. the tags still all map onto one image. A
+# tag that moved to another image between the listing and the save lands in a
+# different entry and is rejected here, rather than silently mapping a restored
+# tag onto the wrong image.
+#
+# This deliberately does not compare against the recorded image ID. That ID is
+# the config digest under the classic image store but the manifest/index digest
+# under the containerd image store (Moby 28+), and the compatibility
+# manifest.json's Config field always holds the config digest, so a
+# config-only comparison would reject a valid containerd archive. The caller
+# has already checked the recorded ID is present in the archive's listing.
+_archive_tags_share_one_image() {
+  local archive="$1"; shift
+  local manifest entry tag owner="" found_in
+  local -a entries=()
+
+  manifest="$(gzip -dc -- "$archive" 2>/dev/null | tar -xOf - manifest.json 2>/dev/null)"
+  [[ -n $manifest ]] || manifest="$(gzip -dc -- "$archive" 2>/dev/null | tar -xOf - ./manifest.json 2>/dev/null)"
+  [[ -n $manifest ]] || return 1
+
+  local IFS='}'
+  read -ra entries <<<"$manifest"
+
+  for tag in "$@"; do
+    found_in=""
+    for entry in "${entries[@]}"; do
+      [[ $entry == *'"RepoTags"'* ]] || continue
+      if [[ $entry == *"\"$tag\""* ]]; then
+        found_in="$entry"
+        break
+      fi
+    done
+    [[ -n $found_in ]] || return 1
+    if [[ -z $owner ]]; then
+      owner="$found_in"
+    elif [[ $owner != "$found_in" ]]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+# A completed snapshot's .shippi-complete marker proves an earlier run
+# *finished*, not that an archive's bytes still match the checksum recorded in
+# that snapshot's CHECKSUMS.sha256. Before hardlinking a reused image archive,
+# compare it against that entry: if the entry is missing or the bytes differ,
+# the caller must fall through to a fresh save-and-validate instead of linking
+# damaged bytes into the new snapshot, where write_checksums would then record
+# them as the new baseline and --verify would bless the damage.
+_archive_reuse_is_intact() {
+  local snap="$1" name="$2" expected actual
+  [[ -f "$snap/CHECKSUMS.sha256" ]] || return 1
+  # CHECKSUMS.sha256 lines are "<hash>  <path relative to the snapshot dir>".
+  # The archive name is built from sanitised and hex characters only, so the
+  # field equality below never trips over awk pattern metacharacters.
+  expected="$(awk -v p="docker/images/$name" '$2 == p { print $1; exit }' "$snap/CHECKSUMS.sha256")"
+  [[ -n $expected ]] || return 1
+  actual="$(sha256sum -- "$snap/docker/images/$name" 2>/dev/null)" || return 1
+  actual="${actual%% *}"
+  [[ $actual == "$expected" ]]
+}
+
+# `docker save` writes every locally available platform of a multi-platform
+# image, but the image ID is the stable index digest: pulling a new variant
+# leaves the reuse key unchanged while changing what a fresh save would write.
+# The available platform set lives in the API's `Manifests` field, which is
+# gated behind `manifests=1` and never requested by the `docker image inspect`
+# CLI, so ask the daemon directly. Prints one
+# "<os>\t<arch>\t<variant>\t<digest>" line per available manifest, sorted.
+# Returns non-zero when the set cannot be read (no curl/jq, a remote daemon, a
+# permission error), so the caller disables reuse rather than risk omitting a
+# variant.
+_docker_available_platforms() {
+  local id="$1" ver host sock out
+  command -v curl >/dev/null 2>&1 || return 1
+  command -v jq >/dev/null 2>&1 || return 1
+  ver="$(docker version --format '{{.Server.APIVersion}}' 2>/dev/null)" || return 1
+  [[ $ver =~ ^[0-9]+\.[0-9]+$ ]] || return 1
+  if [[ -n ${DOCKER_HOST:-} ]]; then
+    host="$DOCKER_HOST"
+  else
+    # Resolve the daemon the Docker CLI would use. A context pointing at a
+    # remote or otherwise non-unix daemon cannot be probed over a local socket,
+    # and falling back to the default socket could read a different daemon.
+    host="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null)" || return 1
+  fi
+  [[ $host == unix://* ]] || return 1
+  sock="${host#unix://}"
+  [[ -n $sock ]] || return 1
+  out="$(curl -sS --max-time 10 --unix-socket "$sock" \
+    "http://localhost/v$ver/images/sha256%3A${id#sha256:}/json?manifests=1" 2>/dev/null)" || return 1
+  out="$(jq -r '.Manifests[]? | select(.Available) |
+    [ (.Descriptor.platform.os // "?"),
+      (.Descriptor.platform.architecture // "?"),
+      (.Descriptor.platform.variant // ""),
+      .Descriptor.digest ] | @tsv' <<<"$out" | LC_ALL=C sort)" || return 1
+  [[ -n $out ]] || return 1
+  printf '%s\n' "$out"
+}
+
+# Read the platform inventory recorded in a saved image archive's index.json.
+# A multi-platform image can lose a variant between the pre-save probe and
+# `docker save`; naming the archive from its own inventory keeps a later run
+# with the full platform set from reusing a partial archive. Returns non-zero
+# when the archive exposes no platform metadata, so the caller names the archive
+# from a per-archive nonce instead of trusting the pre-save probe.
+_archive_available_platforms() {
+  local archive="$1" index out
+  command -v jq >/dev/null 2>&1 || return 1
+  index="$(gzip -dc -- "$archive" 2>/dev/null | tar -xOf - index.json 2>/dev/null)" || index=""
+  [[ -n $index ]] || index="$(gzip -dc -- "$archive" 2>/dev/null | tar -xOf - ./index.json 2>/dev/null)" || index=""
+  [[ -n $index ]] || return 1
+  out="$(jq -r '.manifests[]? | select(.platform != null) |
+    [ (.platform.os // "?"),
+      (.platform.architecture // "?"),
+      (.platform.variant // ""),
+      (.digest // .Descriptor.digest // "?") ] | @tsv' <<<"$index" 2>/dev/null | LC_ALL=C sort)" || return 1
+  [[ -n $out ]] || return 1
+  printf '%s\n' "$out"
+}
+
+docker_component() {
+  if ! command -v docker >/dev/null 2>&1; then
+    status_skip docker "no docker binary"
+    return 0
+  fi
+  if ! docker info >/dev/null 2>&1; then
+    status_fail docker "docker info failed (daemon unreachable or no permission)"
+    return 1
+  fi
+
+  local dir="$SNAP_DIR/docker"
+  local failed=0
+  local container_q volume_q listing id ref short out safe partial taghash listing_file platforms
+  local desc reuse_allowed multi_platform archive_platforms final_hash final_out
+  local vol current_identity
+  local -a container_ids=()
+  local -a volume_names=()
+  declare -A refs=()
+  declare -A volume_identities=()
+
+  if ! mkdir -p -- "$dir/images" 2>/dev/null; then
+    status_fail docker "could not create $dir"
+    return 1
+  fi
+
+  # Metadata first: it is small, always applicable, and tells a restore what
+  # the images and volumes belonged to even if an image archive fails.
+  container_q="$(docker ps -aq 2>/dev/null)" || failed=1
+  if [[ -n $container_q ]]; then
+    mapfile -t container_ids <<<"$container_q"
+    if ! docker inspect "${container_ids[@]}" >"$dir/containers.json" 2>/dev/null; then
+      printf '[]\n' >"$dir/containers.json"
+      failed=1
+    fi
+  else
+    printf '[]\n' >"$dir/containers.json" || failed=1
+  fi
+
+  volume_q="$(docker volume ls -q 2>/dev/null)" || failed=1
+  if [[ -n $volume_q ]]; then
+    mapfile -t volume_names <<<"$volume_q"
+    # Ask for the identity and the full inspect object in the same call, so the
+    # baseline compared after export actually comes from the metadata saved in
+    # volumes.json. A separate identity inspect could see a replacement volume
+    # while volumes.json still describes the old one. A volume name can be
+    # deleted and reused before docker run binds it; CreatedAt changes with the
+    # instance, so retain it beside the metadata and compare it after export.
+    local volume_inspect="$WORK_TMP/volume-inspect.tsv"
+    local vname vcreated vjson sep=""
+    if docker volume inspect \
+      --format '{{.Name}}{{"\x1f"}}{{.CreatedAt}}{{"\x1f"}}{{json .}}' \
+      "${volume_names[@]}" >"$volume_inspect" 2>/dev/null; then
+      {
+        printf '[\n'
+        while IFS=$'\x1f' read -r vname vcreated vjson; do
+          [[ -n $vname ]] || continue
+          volume_identities["$vname"]="$vcreated"
+          printf '%s  %s\n' "$sep" "$vjson"
+          sep=","
+        done <"$volume_inspect"
+        printf '\n]\n'
+      } >"$dir/volumes.json" 2>/dev/null || {
+        printf '[]\n' >"$dir/volumes.json"
+        failed=1
+      }
+    else
+      printf '[]\n' >"$dir/volumes.json"
+      failed=1
+    fi
+  else
+    printf '[]\n' >"$dir/volumes.json" || failed=1
+  fi
+
+  docker ps -a >"$dir/containers.txt" 2>/dev/null || { : >"$dir/containers.txt"; failed=1; }
+  docker volume ls >"$dir/volumes.txt" 2>/dev/null || { : >"$dir/volumes.txt"; failed=1; }
+  docker system df >"$dir/disk.txt" 2>/dev/null || { : >"$dir/disk.txt"; failed=1; }
+  docker network ls >"$dir/network.txt" 2>/dev/null || { : >"$dir/network.txt"; failed=1; }
+  docker info >"$dir/info.txt" 2>/dev/null || { : >"$dir/info.txt"; failed=1; }
+
+  listing="$(docker image ls --no-trunc --format '{{.ID}}\t{{.Repository}}:{{.Tag}}' 2>/dev/null)" || {
+    listing=""
+    failed=1
+  }
+
+  while IFS=$'\t' read -r id ref; do
+    [[ -n $id ]] || continue
+    refs["$id"]="${refs[$id]:-}${ref}"$'\n'
+  done <<<"$listing"
+
+  for id in "${!refs[@]}"; do
+    local -a tags=()
+    short="${id#sha256:}"
+    short="${short:0:12}"
+    while IFS= read -r ref; do
+      [[ -n $ref ]] || continue
+      # A digest-only pull lists as repo:<none>; `docker save repo:<none>` is
+      # rejected, so skip any tag that is <none> in either position.
+      case "$ref" in
+        '<none>:<none>'|'<none>:'*|*':<none>') continue ;;
+      esac
+      tags+=("$ref")
+    done <<<"${refs[$id]}"
+
+    # A dangling-only image has no usable tag, and `docker save` on a bare ID
+    # writes an archive with "RepoTags": null: it loads back untagged, which is
+    # not a restore. Save by tag (all of them, so every name comes back).
+    (( ${#tags[@]} )) || continue
+
+    safe="${tags[0]//\//_}"
+    safe="${safe//:/_}"
+    safe="${safe//@/_}"
+    safe="${safe//[^A-Za-z0-9._-]/_}"
+    safe="${safe:0:128}"
+    [[ -n $safe ]] || safe="image"
+
+    # The filename records a hash of the whole sorted tag set *and* the image's
+    # locally available platform set. Hashing only tags[0] would drop a second
+    # tag on hardlink reuse; hashing only the image ID would not change when a
+    # platform variant is pulled, because the ID is the stable index digest and
+    # `docker save` (no --platform) writes every locally available variant. A
+    # changed platform set must therefore change the name and force a fresh save
+    # instead of reusing an archive that lacks the new variant. Single-platform
+    # images have no variant to add, so they reuse on ID and tags alone.
+    reuse_allowed=1
+    multi_platform=0
+    platforms=""
+    # Reuse is only allowed when the image's descriptor was read and positively
+    # classified. A failed inspection, or a descriptor that is neither a known
+    # multi-platform index nor a clearly single-platform manifest, disables
+    # reuse: without a positive read we cannot be sure what a fresh save would
+    # write, so a hardlinked archive could omit a variant.
+    if desc="$(docker image inspect --format '{{json .Descriptor}}' "${tags[0]}" 2>/dev/null)"; then
+      case "$desc" in
+        *'image.index'*|*'manifest.list'*)
+          # Multi-platform: the available platform set is only reachable through
+          # the API. If it cannot be read, disable reuse for this image rather
+          # than risk reusing an archive that omits a newly pulled variant.
+          multi_platform=1
+          if ! platforms="$(_docker_available_platforms "$id")"; then
+            reuse_allowed=0
+          fi
+          ;;
+        *'image.manifest'*|*'distribution.manifest.v2'*)
+          # A positively identified single-platform manifest: reuse is keyed on
+          # the image ID and tag set alone, with no variant to add.
+          ;;
+        *)
+          # The descriptor was read but is not a recognisable multi-platform
+          # index or single-platform manifest.
+          reuse_allowed=0
+          ;;
+      esac
+    else
+      reuse_allowed=0
+    fi
+    taghash="$(printf '%s\n' "${tags[@]}" "$platforms" | LC_ALL=C sort | sha256sum | cut -c1-12)"
+    out="$dir/images/${safe}-${short}-${taghash}.tar.gz"
+
+    # Reuse only from a snapshot that actually finished *and* whose archive
+    # still matches its recorded checksum. .shippi-complete is written after
+    # the checksums, so an archive from an interrupted run can never be
+    # hardlinked; the checksum re-check catches an archive damaged after the
+    # run completed, which the marker alone cannot prove.
+    if (( reuse_allowed )) && [[ -n $PREV_SNAPSHOT && -f "$PREV_SNAPSHOT/.shippi-complete" &&
+          -f "$PREV_SNAPSHOT/docker/images/${safe}-${short}-${taghash}.tar.gz" ]] &&
+      _archive_reuse_is_intact "$PREV_SNAPSHOT" "${safe}-${short}-${taghash}.tar.gz" &&
+      ln "$PREV_SNAPSHOT/docker/images/${safe}-${short}-${taghash}.tar.gz" "$out" 2>/dev/null; then
+      continue
+    fi
+
+    # Save to a .partial path and only move it into place once the archive has
+    # been checked, so a killed `docker save | gzip` never leaves a truncated
+    # file at the real archive path.
+    partial="$out.partial"
+    listing_file="$WORK_TMP/image-listing.txt"
+    rm -f -- "$partial"
+    if docker save "${tags[@]}" 2>/dev/null | gzip -1 >"$partial"; then
+      # A tag can move between listing and save, so confirm the archive really
+      # holds this image and maps every saved tag onto it. The listing pass
+      # reads the whole table of contents, so a truncated gzip stream fails
+      # here, and the grep then requires the recorded image ID to be present.
+      # That ID is the config digest under the classic store but the
+      # manifest/index digest under the containerd store; either way its blob
+      # is named after it in the archive, so presence is store-agnostic. The
+      # tag->image mapping is then checked against the archive's own
+      # manifest.json: a tag that moved to another image still leaves the
+      # recorded ID present (via an unchanged tag) and would pass the grep.
+      #
+      # The listing goes to a file, not down a pipe into `grep -q`: grep exits
+      # at the first match, the writers take SIGPIPE, and `set -o pipefail`
+      # would then report a perfectly good archive as bad. That same
+      # `set +o pipefail` also discards gzip's own exit status, and gzip only
+      # reports a CRC mismatch at end-of-stream, after it has already written a
+      # complete listing for tar to read. Check gzip integrity as a separate
+      # full-stream pass first, so a corrupt-but-still-listable archive is
+      # rejected rather than published.
+      if gzip -t -- "$partial" 2>/dev/null &&
+        ( set +o pipefail; gzip -dc -- "$partial" 2>/dev/null | tar -t ) >"$listing_file" 2>/dev/null &&
+        grep -qF -- "${id#sha256:}" "$listing_file" &&
+        _archive_tags_share_one_image "$partial" "${tags[@]}"; then
+        # A multi-platform archive's own index.json is authoritative for its
+        # reuse key: if the daemon saved fewer platforms than the pre-save
+        # probe saw, naming it by the archive's inventory ensures a later run
+        # with the full platform set will not reuse the partial archive.
+        final_hash="$taghash"
+        if (( multi_platform )); then
+          if archive_platforms="$(_archive_available_platforms "$partial")"; then
+            final_hash="$(printf '%s\n' "${tags[@]}" "$archive_platforms" | LC_ALL=C sort | sha256sum | cut -c1-12)"
+          else
+            # The archive's own platform inventory could not be read, so the
+            # pre-save probe is the only (untrusted) inventory. Naming the
+            # archive from it would be recomputed by a later run and reused even
+            # though the daemon may have saved fewer platforms than the probe
+            # saw. Name it from a per-archive nonce instead, so a later run can
+            # never reuse a mis-named archive; it is still a complete, restorable
+            # archive, just not a hardlink source.
+            final_hash="$(printf '%s\n' "${tags[@]}" "unverifiable-$$-$RANDOM" | LC_ALL=C sort | sha256sum | cut -c1-12)"
+          fi
+        fi
+        final_out="$dir/images/${safe}-${short}-${final_hash}.tar.gz"
+        # A rename can still fail (read-only filesystem, full disk) after the
+        # check passes. Treat it like a failed check: discard the archive and
+        # mark the component, rather than reporting ok and pruning next to a
+        # snapshot that is missing this image.
+        if ! mv -- "$partial" "$final_out"; then
+          warn "image ${tags[0]}: could not move the checked archive into place; discarding it"
+          rm -f -- "$partial"
+          failed=1
+        fi
+      else
+        warn "image ${tags[0]}: saved archive is truncated, lacks the recorded image, or maps its tags onto different images; discarding it"
+        rm -f -- "$partial"
+        failed=1
+      fi
+    else
+      rm -f -- "$partial"
+      failed=1
+    fi
+  done
+
+  # Volume contents need a helper image because the host user cannot read
+  # /var/lib/docker. Off by default: it pulls an image and can be slow.
+  if (( WITH_VOLUMES )); then
+    if mkdir -p -- "$dir/volumes" 2>/dev/null; then
+      local volsafe out partial
+      for vol in "${volume_names[@]}"; do
+        [[ -n $vol ]] || continue
+        if [[ -z ${volume_identities[$vol]:-} ]]; then
+          warn "volume $vol: could not confirm its identity; export failed"
+          WARNINGS+=("volume $vol: export failed")
+          continue
+        fi
+        volsafe="${vol//[^A-Za-z0-9._-]/_}"
+        out="$dir/volumes/$volsafe.tar.gz"
+        # The tarball is written by the client, not through a daemon-side bind
+        # mount: `-v "$dir/volumes:/backup"` resolves the output directory on
+        # the daemon host, so with a remote Docker context tar can succeed there
+        # while the selected backup drive (on the client) receives nothing and
+        # the local checksum list then has no volume archive to check. Stream to
+        # a client-side .partial file and publish it only after it verifies,
+        # mirroring the image-archive path.
+        partial="$out.partial"
+        rm -f -- "$partial"
+        # Mount read-only with volume-nocopy: a plain `:ro` still lets the
+        # daemon initialize an empty volume with files from /data in the helper
+        # image, silently adding them to the archived source data. Copy-up must
+        # stay disabled so an empty volume is exported empty, never populated.
+        if docker run --rm --network none \
+          --mount "type=volume,source=$vol,target=/data,readonly,volume-nocopy" \
+          "$HELPER_IMAGE" tar -cz -C /data . \
+          >"$partial" 2>>"$WORK_TMP/docker-volumes.log" &&
+          gzip -t -- "$partial" 2>/dev/null &&
+          ( set +o pipefail; gzip -dc -- "$partial" 2>/dev/null | tar -t ) \
+            >/dev/null 2>/dev/null; then
+          current_identity="$(docker volume inspect --format '{{.CreatedAt}}' "$vol" 2>/dev/null)" || current_identity=""
+          if [[ $current_identity != "${volume_identities[$vol]}" ]]; then
+            warn "volume $vol: identity changed or could not be confirmed after export; discarding archive"
+            rm -f -- "$partial"
+            WARNINGS+=("volume $vol: export failed (volume identity changed)")
+            continue
+          fi
+          # A rename can still fail after the check passes, just as for image
+          # archives: discard rather than leave a volume unexported under an ok
+          # status.
+          if ! mv -- "$partial" "$out"; then
+            warn "volume $vol: could not move the checked archive into place; discarding it"
+            rm -f -- "$partial"
+            WARNINGS+=("volume $vol: export failed")
+          fi
+        else
+          warn "volume $vol: export failed (see MANIFEST.txt)"
+          rm -f -- "$partial"
+          WARNINGS+=("volume $vol: export failed")
+        fi
+      done
+    else
+      warn "could not create $dir/volumes"
+      WARNINGS+=("could not create the volumes directory")
+    fi
+  fi
+
+  if (( failed )); then
+    status_fail docker "one or more metadata or image steps failed"
+    return 1
+  fi
+  status_ok docker
+  return 0
+}
+
+find_home_repos() {
+  local gitpath p c pattern walk
+  local -a prune_paths=()
+  local -a expr=()
+  # Walk HOME_ABS, not $HOME: find (default -P) does not descend into a symlink
+  # given as the starting point, so a symlinked $HOME would return nothing and
+  # every repo would be recorded as skipped. The prune paths and the case guard
+  # below must be expressed in the same resolved terms so they still match the
+  # walk's output. prune_paths stays literal for the case guard; find's -path
+  # arguments need glob escaping so a bracketed destination cannot prune a
+  # sibling whose name merely matches the wildcard pattern.
+  for c in "${HOME_CACHE_PATHS[@]}"; do
+    prune_paths+=("$HOME_ABS/$c")
+    (( ${#expr[@]} )) && expr+=(-o )
+    pattern="$(_find_escape "$HOME_ABS/$c")"
+    expr+=(-path "$pattern")
+  done
+  if (( DEST_INSIDE_HOME )); then
+    pattern="$(_find_escape "$DEST_ABS")"
+    expr+=(-o -path "$pattern")
+    prune_paths+=("$DEST_ABS")
+  fi
+
+  # Prune the cache trees during the walk, not after it: node_modules and the
+  # package caches can contain tens of thousands of entries and nothing worth
+  # bundling. The case filter below stays as a second line of defence.
+  # `.git` entries cover working trees; a bare repository has no `.git` child,
+  # so also emit candidate `HEAD` files and validate their parent as a bare
+  # repository root below. Capture find's walk in WORK_TMP so its exit status is
+  # checked rather than hidden behind a process substitution.
+  walk="$(mktemp "${WORK_TMP:-${TMPDIR:-/tmp}}/shippi-repos-walk.XXXXXX")" || return 1
+  if ! find "$HOME_ABS" \( "${expr[@]}" -o -name node_modules \) -prune -o -name .git -prune -print0 -o -type f -name HEAD -print0 2>/dev/null >"$walk"; then
+    rm -f -- "$walk"
+    return 1
+  fi
+  while IFS= read -r -d '' gitpath; do
+    case "$gitpath" in
+      */.git)
+        p="${gitpath%/.git}"
+        ;;
+      */HEAD)
+        p="${gitpath%/HEAD}"
+        [[ -f "$p/HEAD" && -d "$p/objects" && -d "$p/refs" ]] || continue
+        [[ $(git -C "$p" rev-parse --is-bare-repository 2>/dev/null) == true ]] || continue
+        ;;
+      *)
+        continue
+        ;;
+    esac
+    [[ -n $p ]] || continue
+    case "$p" in
+      "$HOME_ABS/node_modules"|"$HOME_ABS/node_modules/"*|*/node_modules|*/node_modules/*) continue ;;
+    esac
+    for c in "${prune_paths[@]}"; do
+      case "$p" in
+        "$c"|"$c"/*) continue 2 ;;
+      esac
+    done
+    printf '%s\0' "$p"
+  done <"$walk"
+  rm -f -- "$walk" || return 1
+  return 0
+}
+
+# `git bundle verify` is not a restore test: a bundle made from a shallow clone
+# omits the parents its boundary commits need, yet verify still calls it "a
+# complete history", and cloning that bundle in a fresh repository fails at the
+# missing objects. Cloning the bundle into a throwaway bare repo is the real
+# check — the clone's fetch traverses every referenced object, so a bundle that
+# cannot stand on its own fails here instead of being blessed as a restore
+# point. The clone can be as large as the repository, so a backup keeps it in
+# the destination-owned scratch directory rather than filling system tmp;
+# standalone --verify has no WORK_TMP and retains the TMPDIR fallback.
+_bundle_restores() {
+  local bundle="$1" tmp
+  tmp="$(mktemp -d "${WORK_TMP:-${TMPDIR:-/tmp}}/shippi-bundle.XXXXXX")" || return 1
+  if git clone -q --bare -- "$bundle" "$tmp/repo" >/dev/null 2>&1; then
+    rm -rf -- "$tmp"
+    return 0
+  fi
+  rm -rf -- "$tmp"
+  return 1
+}
+
+repos_component() {
+  local outdir="$SNAP_DIR/repos"
+  local -a repos=() rels=() bundles=()
+  local repo rel bundle branch head dirty history missing failed=0 i j
+
+  if ! mkdir -p -- "$outdir" 2>/dev/null; then
+    status_fail repos "could not create $outdir"
+    return 1
+  fi
+
+  if ! find_home_repos >"$WORK_TMP/home-repos.nul"; then
+    status_fail repos "could not discover git repositories under \$HOME"
+    return 1
+  fi
+  if ! mapfile -d '' -t repos <"$WORK_TMP/home-repos.nul"; then
+    status_fail repos "could not read discovered repositories"
+    return 1
+  fi
+
+  if (( ${#repos[@]} == 0 )); then
+    status_skip repos "no git repositories under \$HOME"
+    return 0
+  fi
+
+  # Each bundle lives at bundles/<rel>.bundle, preserving the repo's directory
+  # tree instead of flattening `work/a/b` and `work/a__b` onto the same name and
+  # keeping bundles out of the repos.txt inventory's namespace. Two repos must
+  # never produce bundle paths where one is the parent directory of the other
+  # (e.g. `a` and `a.bundle/x`), so detect that before writing.
+  for repo in "${repos[@]}"; do
+    rel="${repo#"$HOME_ABS"/}"
+    if [[ $rel == "$repo" || -z $rel ]]; then
+      rel="HOME"
+    fi
+    rels+=("$rel")
+    bundles+=("$outdir/bundles/$rel.bundle")
+  done
+  for (( i = 0; i < ${#bundles[@]}; i++ )); do
+    for (( j = i + 1; j < ${#bundles[@]}; j++ )); do
+      if [[ "${bundles[j]}" == "${bundles[i]}" ||
+            "${bundles[j]}" == "${bundles[i]}"/* ||
+            "${bundles[i]}" == "${bundles[j]}"/* ]]; then
+        status_fail repos "bundle paths collide: ${rels[i]} and ${rels[j]}"
+        return 1
+      fi
+    done
+  done
+
+  : >"$outdir/repos.txt"
+
+  for (( i = 0; i < ${#repos[@]}; i++ )); do
+    repo="${repos[i]}"
+    rel="${rels[i]}"
+    bundle="${bundles[i]}"
+
+    if ! mkdir -p -- "$(dirname -- "$bundle")" 2>/dev/null; then
+      failed=1
+      printf 'path: %s\n  bundle: FAILED to create parent directory\n\n' "$rel" >>"$outdir/repos.txt"
+      continue
+    fi
+
+    # A shallow clone's history stops at the shallow boundary, and the bundle
+    # omits the parents those boundary commits need, so it verifies but cannot
+    # be cloned in a fresh repo. Detect the source and refuse it up front rather
+    # than writing a bundle that is not a restore point.
+    if [[ $(git -C "$repo" rev-parse --is-shallow-repository 2>/dev/null) == true ]]; then
+      failed=1
+      printf 'path: %s\n  bundle: FAILED shallow repository (cannot produce a standalone bundle)\n\n' "$rel" >>"$outdir/repos.txt"
+      continue
+    fi
+
+    # An unborn HEAD with no refs is a valid empty repository, not a backup
+    # failure: git cannot bundle history that does not exist. A read error is
+    # different and must stay FAILED rather than being mistaken for emptiness.
+    if ! history="$(git -C "$repo" rev-list --all --max-count=1 2>>"$WORK_TMP/repos.log")"; then
+      failed=1
+      printf 'path: %s\n  bundle: FAILED to read refs\n\n' "$rel" >>"$outdir/repos.txt"
+      continue
+    fi
+    if [[ -z $history ]]; then
+      printf 'path: %s\n  bundle: skipped (no commits)\n\n' "$rel" >>"$outdir/repos.txt"
+      continue
+    fi
+
+    if ! git -C "$repo" bundle create "$bundle" --all >/dev/null 2>>"$WORK_TMP/repos.log"; then
+      rm -f -- "$bundle"
+      failed=1
+      # A partial clone that is missing objects fails here instead of lazily
+      # fetching into the source repository. Say so explicitly when the
+      # missing-object list confirms why.
+      missing="$(git -C "$repo" rev-list --objects --all --missing=print 2>/dev/null)" || missing=""
+      if [[ $missing == '?'* || $missing == *$'\n?'* ]]; then
+        printf 'path: %s\n  bundle: FAILED missing objects (partial clone; fetch or backfill before backing up)\n\n' "$rel" >>"$outdir/repos.txt"
+      else
+        printf 'path: %s\n  bundle: FAILED to create\n\n' "$rel" >>"$outdir/repos.txt"
+      fi
+      continue
+    fi
+
+    # A bundle that cannot be verified is not a backup. Check it now, while
+    # the repo is still on the box.
+    if ! git -C "$repo" bundle verify "$bundle" >/dev/null 2>>"$WORK_TMP/repos.log"; then
+      failed=1
+      printf 'path: %s\n  bundle: FAILED verification\n\n' "$rel" >>"$outdir/repos.txt"
+      continue
+    fi
+
+    # Verification is still not a restore test (a shallow bundle passes it), so
+    # confirm the bundle clones into an empty repository on its own. This is the
+    # check that catches a bundle whose objects are not self-contained.
+    if ! _bundle_restores "$bundle"; then
+      rm -f -- "$bundle"
+      failed=1
+      printf 'path: %s\n  bundle: FAILED standalone restore (objects missing outside the source repo)\n\n' "$rel" >>"$outdir/repos.txt"
+      continue
+    fi
+
+    branch="$(git -C "$repo" rev-parse --abbrev-ref HEAD 2>/dev/null || printf '?')"
+    head="$(git -C "$repo" log -1 --format='%H %s' 2>/dev/null || printf 'no commits')"
+    dirty="$(git -C "$repo" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+    # The inventory entry is part of the backup: an append that fails (full
+    # disk, read-only filesystem) must fail the component, not report a bundle
+    # as recorded when its metadata never reached repos.txt.
+    if ! {
+      printf 'path: %s\n' "$rel"
+      printf '  bundle: %s\n' "bundles/$rel.bundle"
+      printf '  branch: %s\n' "$branch"
+      printf '  head: %s\n' "$head"
+      printf '  uncommitted: %s change(s) (uncommitted work is only in home/)\n\n' "$dirty"
+    } >>"$outdir/repos.txt"; then
+      failed=1
+      warn "could not record bundle metadata for $rel in repos.txt"
+    fi
+  done
+
+  if (( failed )); then
+    status_fail repos "one or more bundles failed to create, verify, or restore"
+    return 1
+  fi
+  status_ok repos
+  return 0
+}
+
+system_component() {
+  local dir="$SNAP_DIR/system"
+  local failed=0
+  local -a failed_items=()
+
+  if ! mkdir -p -- "$dir" 2>/dev/null; then
+    status_fail system "could not create $dir"
+    return 1
+  fi
+
+  { hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || printf 'unknown\n'; } >"$dir/host.txt" 2>/dev/null || true
+
+  if [[ -r /etc/os-release ]]; then
+    if ! cp /etc/os-release "$dir/os-release.txt" 2>/dev/null; then
+      : >"$dir/os-release.txt"
+      failed=1
+      failed_items+=("os-release")
+    fi
+  else
+    printf '# /etc/os-release is not readable\n' >"$dir/os-release.txt" ||
+      { failed=1; failed_items+=("os-release"); }
+  fi
+
+  if command -v dpkg >/dev/null 2>&1; then
+    if ! dpkg --get-selections >"$dir/dpkg-selections.txt" 2>/dev/null; then
+      : >"$dir/dpkg-selections.txt"
+      failed=1
+      failed_items+=(dpkg)
+    fi
+  else
+    printf '# dpkg is not installed\n' >"$dir/dpkg-selections.txt" ||
+      { failed=1; failed_items+=(dpkg); }
+  fi
+
+  if command -v systemctl >/dev/null 2>&1; then
+    if ! systemctl list-unit-files --state=enabled --no-pager --no-legend \
+      >"$dir/enabled-services.txt" 2>/dev/null; then
+      : >"$dir/enabled-services.txt"
+      failed=1
+      failed_items+=(systemctl)
+    fi
+  else
+    printf '# systemctl is not installed\n' >"$dir/enabled-services.txt" ||
+      { failed=1; failed_items+=(systemctl); }
+  fi
+
+  # An absent crontab is normal, not a failure.
+  if command -v crontab >/dev/null 2>&1; then
+    if ! crontab -l >"$dir/cron.txt" 2>/dev/null; then
+      printf '# no crontab for %s\n' "$(id -un 2>/dev/null || printf 'this user')" >"$dir/cron.txt" ||
+        { failed=1; failed_items+=(cron); }
+    fi
+  else
+    printf '# crontab is not installed\n' >"$dir/cron.txt" ||
+      { failed=1; failed_items+=(cron); }
+  fi
+
+  if [[ -r /etc/fstab ]]; then
+    if ! cp /etc/fstab "$dir/fstab.txt" 2>/dev/null; then
+      : >"$dir/fstab.txt"
+      failed=1
+      failed_items+=("fstab")
+    fi
+  else
+    printf '# /etc/fstab is not readable\n' >"$dir/fstab.txt" ||
+      { failed=1; failed_items+=(fstab); }
+  fi
+
+  if command -v lsblk >/dev/null 2>&1; then
+    if ! lsblk -J >"$dir/lsblk.txt" 2>/dev/null; then
+      : >"$dir/lsblk.txt"
+      failed=1
+      failed_items+=(lsblk)
+    fi
+  else
+    printf '# lsblk is not installed\n' >"$dir/lsblk.txt" ||
+      { failed=1; failed_items+=(lsblk); }
+  fi
+
+  if ! df -h >"$dir/df.txt" 2>/dev/null; then
+    : >"$dir/df.txt"
+    failed=1
+    failed_items+=(df)
+  fi
+
+  if (( failed )); then
+    warn "system probes failed: ${failed_items[*]}"
+    status_fail system "probes failed: ${failed_items[*]}"
+    return 1
+  fi
+  status_ok system
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Manifest and checksums
+# ---------------------------------------------------------------------------
+
+write_manifest() {
+  local manifest="$SNAP_DIR/MANIFEST.txt"
+  local tmp="$WORK_TMP/MANIFEST.txt"
+  local name bytes total=0
+
+  FINISHED="$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || date)"
+
+  {
+    printf '%s %s\n' "$TOOL" "$VERSION"
+    printf 'hostname: %s\n' "$HOST_DISPLAY"
+    printf 'started: %s\n' "$STARTED"
+    printf 'finished: %s\n' "$FINISHED"
+    printf 'destination: %s\n' "$DEST_ABS"
+    printf 'snapshot: %s\n' "$SNAP_DIR"
+    printf '\n'
+    printf 'home:\n'
+    printf '  files: %s\n' "$HOME_FILE_COUNT"
+    printf '  bytes: %s\n' "$HOME_BYTES"
+    printf '\n'
+    printf 'components:\n'
+    for name in home docker repos system; do
+      printf '  %s: %s\n' "$name" "${STATUS[$name]:-unknown}"
+    done
+
+    if (( ${#WARNINGS[@]} )); then
+      printf '\nwarnings:\n'
+      local w
+      for w in "${WARNINGS[@]}"; do
+        printf '  - %s\n' "$w"
+      done
+    fi
+
+    printf '\narchives:\n'
+    for name in docker/images docker/volumes repos system; do
+      bytes="$(dir_bytes "$SNAP_DIR/$name")"
+      total=$((total + bytes))
+      printf '  %-16s %s (%s bytes)\n' "$name" "$(human_bytes "$bytes")" "$bytes"
+    done
+    printf '  %-16s %s (%s bytes)\n' "total" "$(human_bytes "$total")" "$total"
+
+    printf '\nrestore: see docs/research/2026-12-01-shippi-backup.md in the shippi-server repo\n'
+  } >"$tmp" || return 1
+
+  mv -f -- "$tmp" "$manifest"
+}
+
+write_checksums() {
+  local snap="$SNAP_DIR"
+  local tmp="$WORK_TMP/CHECKSUMS.sha256"
+  local list="$WORK_TMP/artifact-list"
+  local sorted="$WORK_TMP/artifact-list.sorted"
+  local d f rc=0 i=0 batch=200
+  local -a rel=()
+
+  # An absent component directory means that component was skipped. A find
+  # failure for a directory that exists must not publish a partial checksum
+  # list, so enumerate each one separately and check every status.
+  : >"$list" || {
+    err "could not create the artifact list"
+    return 1
+  }
+  for d in "$snap/docker" "$snap/repos" "$snap/system"; do
+    [[ -d $d ]] || continue
+    if ! find "$d" -type f -print0 >>"$list"; then
+      err "could not enumerate artifacts under $d"
+      rc=1
+    fi
+  done
+  if (( rc )); then
+    return 1
+  fi
+  if ! sort -z "$list" >"$sorted"; then
+    err "could not sort the artifact list"
+    return 1
+  fi
+
+  while IFS= read -r -d '' f; do
+    rel+=("${f#"$snap"/}")
+  done <"$sorted"
+  rel+=("MANIFEST.txt")
+
+  {
+    printf '%s\n' '# CHECKSUMS.sha256 - paths are relative to this snapshot directory.'
+    printf '%s\n' '# The home/ tree is deliberately not hashed: walking every file a second'
+    printf '%s\n' '# time costs more than the backup itself. Correctness there is checked by'
+    printf '%s\n' '# the second rsync dry-run pass during the backup instead.'
+    while (( i < ${#rel[@]} )); do
+      # Feed sha256sum bounded argv batches so a large artifact inventory
+      # cannot exceed E2BIG and a failed batch never publishes a partial list.
+      ( cd "$snap" && sha256sum -- "${rel[@]:i:batch}" ) || { rc=1; break; }
+      i=$((i + batch))
+    done
+  } >"$tmp" || return 1
+  (( rc == 0 )) || return 1
+
+  mv -f -- "$tmp" "$snap/CHECKSUMS.sha256"
+}
+
+# ---------------------------------------------------------------------------
+# Pruning and latest pointer
+# ---------------------------------------------------------------------------
+
+prune_snapshots() {
+  local keep="$1" hostdir="$2"
+  local -a snaps=()
+  local snap completed=0 rc=0 d retire base marker retiring="$hostdir/.shippi-retiring"
+  local nullglob_was_set=0 dotglob_was_set=0
+
+  (( keep == 0 )) && return 0
+  if ! _list_snapshots_desc_into "$hostdir" snaps; then
+    warn "could not enumerate snapshots under $hostdir for pruning"
+    return 1
+  fi
+
+  # Finish any retirement an earlier interrupted prune left behind. Retired
+  # victims live inside a tool-owned state directory, so only entries inside
+  # that directory are ever removed; sibling entries named .shippi-retiring-*
+  # in the host directory are left alone. The directory must carry our owner
+  # marker before its contents are swept, so a pre-existing plain directory at
+  # the reserved path is never adopted and emptied.
+  if [[ -e $retiring || -L $retiring ]]; then
+    if [[ ! -d $retiring || -L $retiring ]]; then
+      warn "refusing to use retirement directory $retiring: not a plain directory"
+      rc=1
+    elif [[ ! -f "$retiring/.shippi-retiring-owner" ||
+            -L "$retiring/.shippi-retiring-owner" ]]; then
+      warn "refusing to use retirement directory $retiring: not created by shippi-backup"
+      rc=1
+    else
+      if shopt -q nullglob; then
+        nullglob_was_set=1
+      fi
+      if shopt -q dotglob; then
+        dotglob_was_set=1
+      fi
+      shopt -s nullglob dotglob
+      local -a retired=("$retiring"/*)
+      (( nullglob_was_set )) || shopt -u nullglob
+      (( dotglob_was_set )) || shopt -u dotglob
+      for d in "${retired[@]}"; do
+        if [[ $d == "$retiring/.shippi-retiring-owner" ]]; then
+          continue
+        fi
+        [[ -d $d && ! -L $d ]] || continue
+        case "$d" in
+          "$BACKUP_ROOT"/*) ;;
+          *)
+            warn "refusing to remove retired snapshot $d: outside $BACKUP_ROOT"
+            rc=1
+            continue
+            ;;
+        esac
+        # Ownership evidence lives in a sibling marker *outside* the payload: a
+        # partial `rm -rf` can delete the in-payload `.shippi-snapshot` marker
+        # first and strand the rest as unowned, which this sweep would then skip
+        # forever. The sibling marker is only removed after the entry's deletion
+        # succeeds, so an interrupted delete is still recognised as ours on the
+        # next retry. The legacy in-payload marker still identifies retirements
+        # made before this fix.
+        marker="$retiring/.owned.${d##*/}"
+        if [[ ! -f $marker && ( ! -f "$d/.shippi-snapshot" || -L "$d/.shippi-snapshot" ) ]]; then
+          warn "skipping unmarked entry in retirement directory: $d"
+          continue
+        fi
+        # Make the tool-owned tree writable and traversable before removing it,
+        # so directories copied in with restrictive source permissions can still
+        # be deleted. Directories only: files may be hardlinked to retained
+        # snapshots, and chmod on them would change the retained copy too.
+        find "$d" -type d -exec chmod u+rwx {} + 2>/dev/null || true
+        if ! rm -rf -- "$d"; then
+          warn "could not remove retired snapshot $d"
+          rc=1
+        else
+          rm -f -- "$marker"
+        fi
+      done
+    fi
+  fi
+
+  for snap in "${snaps[@]}"; do
+    # Only completed snapshots consume retention slots. Incomplete snapshots
+    # are not restore points or reuse sources, so remove them rather than let
+    # one displace the newest completed snapshot that still holds older data.
+    if [[ -f "$snap/.shippi-complete" ]]; then
+      completed=$((completed + 1))
+      (( completed > keep )) || continue
+    fi
+
+    # Never delete the snapshot this run just made, even if the clock moved
+    # backwards and its timestamp is not in the top N. It still consumed a
+    # completed retention slot above when its completion marker is present.
+    if [[ "$snap" == "$SNAP_DIR" ]]; then
+      continue
+    fi
+    case "$snap" in
+      "$BACKUP_ROOT"/*)
+        # Re-check the marker immediately before retiring: a directory that
+        # is not ours must survive even if it appeared in the list.
+        if [[ -f "$snap/.shippi-snapshot" ]]; then
+          base="${snap##*/}"
+          if mkdir -m 700 -- "$retiring" 2>/dev/null; then
+            if ! : >"$retiring/.shippi-retiring-owner"; then
+              warn "could not write ownership marker in $retiring"
+              rc=1
+              continue
+            fi
+          elif [[ ! -d $retiring || -L $retiring ]]; then
+            warn "could not create retirement directory $retiring"
+            rc=1
+            continue
+          elif [[ ! -f "$retiring/.shippi-retiring-owner" ||
+                  -L "$retiring/.shippi-retiring-owner" ]]; then
+            warn "refusing to use retirement directory $retiring: not created by shippi-backup"
+            rc=1
+            continue
+          fi
+          retire="$retiring/$base-$$-$RANDOM"
+          marker="$retiring/.owned.${retire##*/}"
+          # Take the victim out of the eligible snapshot namespace before
+          # removing any payload. If recursive deletion is interrupted, the
+          # damaged directory is ignored as a snapshot (not counted toward
+          # retention) and the next prune retries removing it.
+          if ! mv -T -- "$snap" "$retire" 2>/dev/null; then
+            warn "could not retire old snapshot $snap"
+            rc=1
+            continue
+          fi
+          # Record ownership in a marker that lives outside the payload, so a
+          # partially-completed delete below cannot erase the evidence that this
+          # entry is ours to remove. It is removed only after the recursive
+          # deletion succeeds. If it cannot be written, leave the entry intact
+          # (its in-payload `.shippi-snapshot` is still a fallback signal) for
+          # the next run rather than risk stranding an unmarked half-delete.
+          if ! : >"$marker"; then
+            warn "could not write ownership marker for $retire"
+            rc=1
+            continue
+          fi
+          # Make the tree writable and traversable before deleting it, so
+          # directories copied in with restrictive source permissions can be
+          # removed. Directories only: files may be hardlinked to retained
+          # snapshots.
+          find "$retire" -type d -exec chmod u+rwx {} + 2>/dev/null || true
+          if ! rm -rf -- "$retire"; then
+            warn "could not remove retired snapshot $retire"
+            rc=1
+          else
+            rm -f -- "$marker"
+          fi
+        fi
+        ;;
+      *)
+        warn "refusing to remove $snap: outside $BACKUP_ROOT"
+        rc=1
+        ;;
+    esac
+  done
+  return "$rc"
+}
+
+set_latest() {
+  local hostdir="$1" name="$2"
+  # A regular entry at the latest path is user-owned data, not the backup's
+  # pointer: preserve it without treating that choice as a failed link update.
+  # The distinct status lets the caller skip publication and pruning while
+  # keeping the run itself successful.
+  if [[ -e "$hostdir/latest" && ! -L "$hostdir/latest" ]]; then
+    return 2
+  fi
+  ln -sfn -- "$name" "$hostdir/latest" || return 1
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Verification mode
+# ---------------------------------------------------------------------------
+
+verify_snapshot() {
+  local dir="${1%/}"
+  local hash_out hash_rc=0 ok=0 bad=0 bundle
+  local bundles=()
+  local bundle_list bundle_enum_failed=0
+
+  if [[ -z $dir || ! -d $dir ]]; then
+    err "not a snapshot directory: $dir"
+    exit 2
+  fi
+  # Resolve to an absolute path before building bundle paths: a relative
+  # `--verify ./snapshot` would otherwise be interpreted by `git -C "$tmp"`
+  # against the temporary repository and report every bundle FAILED.
+  dir="$(cd -- "$dir" && pwd -P)" || {
+    err "could not enter $dir"
+    exit 2
+  }
+  if [[ ! -f "$dir/CHECKSUMS.sha256" ]]; then
+    err "missing CHECKSUMS.sha256 in $dir"
+    exit 1
+  fi
+
+  # --strict makes GNU sha256sum fail on malformed lines instead of warning and
+  # verifying only the records it could parse, which would bless a snapshot
+  # whose damaged checksum record names an unverified artifact.
+  hash_out="$( cd "$dir" && sha256sum --strict -c CHECKSUMS.sha256 2>&1 )" || hash_rc=$?
+  printf '%s\n' "$hash_out"
+
+  ok="$(printf '%s\n' "$hash_out" | grep -c ': OK$' || true)"
+  bad="$(printf '%s\n' "$hash_out" | grep -cE ': FAILED' || true)"
+  if (( hash_rc != 0 && bad == 0 )); then
+    bad=1
+  fi
+
+  # `**` skips dot-directories: a repo under work/.private is invisible to the
+  # glob even with globstar, so its bundle would never be verified. find does
+  # not special-case leading dots, so enumerate the bundles with it instead.
+  # Check find's own status: an unreadable repos/ directory must fail
+  # verification rather than look like an empty successful walk.
+  if [[ -d "$dir/repos" ]]; then
+    if ! bundle_list="$(mktemp "${WORK_TMP:-${TMPDIR:-/tmp}}/shippi-bundles.XXXXXX" 2>/dev/null)"; then
+      printf 'repos: FAILED to create bundle listing\n'
+      bad=$((bad + 1))
+      bundle_enum_failed=1
+    elif ! find "$dir/repos" -type f -name '*.bundle' -print0 >"$bundle_list" 2>/dev/null; then
+      printf 'repos: FAILED to enumerate bundles\n'
+      bad=$((bad + 1))
+      bundle_enum_failed=1
+      rm -f -- "$bundle_list" || true
+    else
+      mapfile -d '' -t bundles <"$bundle_list"
+      rm -f -- "$bundle_list" || true
+    fi
+  fi
+
+  if (( ${#bundles[@]} )); then
+    for bundle in "${bundles[@]}"; do
+      # `git bundle verify` would bless a shallow-sourced bundle whose boundary
+      # parents are missing; clone it instead, so only a bundle that restores on
+      # its own is reported OK.
+      if _bundle_restores "$bundle"; then
+        printf '%s: bundle OK\n' "${bundle#"$dir"/}"
+        ok=$((ok + 1))
+      else
+        printf '%s: bundle FAILED\n' "${bundle#"$dir"/}"
+        bad=$((bad + 1))
+      fi
+    done
+  elif (( bundle_enum_failed == 0 )); then
+    printf 'repos: no bundles to verify\n'
+  fi
+
+  printf 'verify: %d ok, %d failed\n' "$ok" "$bad"
+  (( bad == 0 )) && return 0 || return 1
+}
+
+# ---------------------------------------------------------------------------
+# Host lock and reuse source
+# ---------------------------------------------------------------------------
+
+# Choose the newest finished snapshot as the reuse source (home --link-dest and
+# docker archive hardlinks). Reuse must only ever come from a snapshot that
+# actually finished: a FAILED or interrupted run lacks .shippi-complete, and its
+# home/ or archives may be partial, so skip to the newest snapshot that carries
+# the marker.
+select_prev_snapshot() {
+  local d
+  local -a snaps=()
+  PREV_SNAPSHOT=""
+  [[ -d $HOST_DIR ]] || return 0
+  if ! _list_snapshots_desc_into "$HOST_DIR" snaps; then
+    warn "could not enumerate snapshots under $HOST_DIR"
+    return 1
+  fi
+  for d in "${snaps[@]}"; do
+    if [[ -f "$d/.shippi-complete" ]]; then
+      PREV_SNAPSHOT="$d"
+      break
+    fi
+  done
+  return 0
+}
+
+# Serialize runs that target the same host directory. Without this, a run that
+# starts while an earlier run is still copying could --prune that earlier
+# snapshot: the ownership marker is written before the data, so the earlier run
+# looks like a finished (just older) snapshot and the delete re-checks only the
+# marker. Hold the lock from before the previous snapshot is chosen and the new
+# snapshot directory is created, through publication and pruning; the EXIT trap
+# releases it when the run finishes.
+acquire_lock() {
+  local lockfile="$1"
+  # flock releases automatically when this process exits, so a killed run cannot
+  # leave the host directory locked. Require it instead of falling back to
+  # mkdir: a new lock whose PID file has not been written looks stale, so stale
+  # takeover could remove a live holder's lock and allow overlapping writers.
+  if ! command -v flock >/dev/null 2>&1; then
+    err "flock is required for safe backup locking; install util-linux"
+    return 1
+  fi
+  # Opening precedes locking, so > could truncate through a planted symlink.
+  # Refuse an existing link and use <> to create a missing lock without
+  # truncating an existing file.
+  if [[ -L $lockfile ]]; then
+    err "refusing lock file $lockfile: it is a symlink"
+    return 1
+  fi
+  # exec {var}<> keeps the descriptor close-on-exec, so rsync/git/docker never
+  # inherit it, and it never collides with a small fd those tools reuse.
+  exec {LOCK_FD}<>"$lockfile" || {
+    err "could not open lock file $lockfile"
+    return 1
+  }
+  if ! flock -n "$LOCK_FD"; then
+    err "another backup is already running for this host ($lockfile is locked)"
+    exec {LOCK_FD}>&-
+    LOCK_FD=""
+    return 1
+  fi
+  return 0
+}
+
+release_lock() {
+  if [[ -n ${LOCK_FD:-} ]]; then
+    flock -u "$LOCK_FD" 2>/dev/null || true
+    exec {LOCK_FD}>&-
+    LOCK_FD=""
+  fi
+  if [[ -n ${LOCK_DIR:-} ]]; then
+    rm -rf -- "$LOCK_DIR" 2>/dev/null || true
+    LOCK_DIR=""
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Backup run
+# ---------------------------------------------------------------------------
+
+print_plan() {
+  say "$TOOL $VERSION"
+  say "  destination : $DEST_ABS"
+  say "  backup root : $BACKUP_ROOT"
+  say "  snapshot    : $SNAP_DIR"
+  say "  home        : $HOME -> $SNAP_DIR/home"
+  if [[ -n $PREV_SNAPSHOT ]]; then
+    say "  link-dest   : $PREV_SNAPSHOT/home"
+  else
+    say "  link-dest   : none (first snapshot of this host)"
+  fi
+  say "  docker      : images + container/volume metadata$( (( WITH_VOLUMES )) && printf ' + volume contents' )"
+  say "  repos       : git bundles under \$HOME"
+  say "  system      : host, packages, services, cron, fstab, lsblk, df"
+  say "  prune       : $KEEP (0 = never delete)"
+  say "  verify home : $( (( FAST )) && printf 'skipped (--fast)' || printf 'yes' )"
+  say "Dry run: nothing written."
+}
+
+run_backup() {
+  local ts host_raw backup_root_real host_dir_real
+
+  BACKUP_ROOT="$DEST_ABS/shippi-backup"
+  host_raw="$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || printf 'unknown-host')"
+  HOST_DISPLAY="${host_raw%%$'\n'*}"
+  HOST_NAME="${HOST_DISPLAY//[^A-Za-z0-9._-]/_}"
+  [[ -n $HOST_NAME ]] || HOST_NAME="unknown-host"
+  HOST_DIR="$BACKUP_ROOT/$HOST_NAME"
+
+  # DEST_ABS is already resolved, so the backup root and host directory must
+  # resolve to themselves. Any difference means an existing component is a
+  # symlink that would redirect snapshots, the lock or publication outside the
+  # promised <dest>/shippi-backup tree, even if its target stays on the same
+  # mount. Missing components are fine: realpath -m resolves only what exists.
+  _canonical_path "$BACKUP_ROOT" backup_root_real || {
+    err "could not resolve $BACKUP_ROOT"
+    exit 2
+  }
+  if [[ $backup_root_real != "$BACKUP_ROOT" ]]; then
+    err "$BACKUP_ROOT resolves to $backup_root_real via a symlink; refusing"
+    exit 2
+  fi
+  _canonical_path "$HOST_DIR" host_dir_real || {
+    err "could not resolve $HOST_DIR"
+    exit 2
+  }
+  if [[ $host_dir_real != "$HOST_DIR" ]]; then
+    err "$HOST_DIR resolves to $host_dir_real via a symlink; refusing"
+    exit 2
+  fi
+
+  ts="$(date "+$SNAP_TS_FORMAT")"
+  SNAP_NAME="${LABEL:+$LABEL-}$ts"
+  SNAP_DIR="$HOST_DIR/$SNAP_NAME"
+
+  if (( DRY_RUN )); then
+    select_prev_snapshot || return 1
+    print_plan
+    return 0
+  fi
+
+  # Serialize runs against the same host directory before choosing a previous
+  # snapshot or creating a new one. A snapshot's ownership marker is written
+  # before its data, so an overlapping run that finished first would otherwise
+  # --prune this run's half-finished snapshot (it sorts behind the newer one),
+  # and this run could then never write its completion marker.
+  if ! mkdir -p -- "$HOST_DIR" 2>/dev/null; then
+    err "could not create $HOST_DIR"
+    exit 2
+  fi
+  acquire_lock "$HOST_DIR/.lock" || exit 3
+
+  select_prev_snapshot || exit 3
+
+  # Fail before writing anything if this exact snapshot name is taken. Never
+  # overwrite a backup.
+  if [[ -e $SNAP_DIR ]]; then
+    err "snapshot already exists: $SNAP_DIR"
+    exit 3
+  fi
+
+  # A snapshot can hold a private repo bundle or a 0600 home file; without an
+  # explicit mode the umask (often 022) would make those world-readable on a
+  # drive other users can traverse. Leave the caller's umask alone.
+  if ! mkdir -m 700 -- "$SNAP_DIR" 2>/dev/null; then
+    err "could not create $SNAP_DIR"
+    exit 3
+  fi
+
+  # This marker is what --prune trusts. Write it before anything else so a
+  # half-finished snapshot is still recognisably ours.
+  : >"$SNAP_DIR/.shippi-snapshot" || {
+    err "could not write $SNAP_DIR/.shippi-snapshot"
+    exit 3
+  }
+
+  # The scratch directory must be created, not adopted: a predictable
+  # "$BACKUP_ROOT/.tmp.$$" that a crashed earlier run left behind would be
+  # reused (mkdir -p succeeds on an existing directory) and then rm -rf'd by the
+  # EXIT trap. mktemp -d either makes a fresh directory this run alone owns or
+  # fails, so WORK_TMP is only ever a directory we created.
+  WORK_TMP="$(mktemp -d "${BACKUP_ROOT}/.tmp.XXXXXX" 2>/dev/null)" || {
+    err "could not create a scratch directory under $BACKUP_ROOT"
+    exit 3
+  }
+
+  # The target marker is published by rename, not redirect. $BACKUP_ROOT is
+  # shared (unlike the 0700 snapshot dir), so another local user could plant a
+  # `.shippi-backup-target` symlink; `>` would follow it and truncate whatever
+  # it points at. Writing to a file this run alone owns and then `mv -T` (which
+  # replaces the entry itself, never a symlink at the destination) keeps the
+  # marker from clobbering a victim. A failed rename leaves only the copy in
+  # WORK_TMP, which the EXIT trap removes.
+  {
+    printf 'hostname: %s\n' "$HOST_DISPLAY"
+    printf 'created: %s\n' "$STARTED"
+  } >"$WORK_TMP/target-marker" 2>/dev/null &&
+    mv -T -- "$WORK_TMP/target-marker" "$BACKUP_ROOT/.shippi-backup-target" 2>/dev/null \
+    || warn "could not write the target marker"
+
+  say "$TOOL $VERSION -> $SNAP_DIR"
+
+  # A component that returns non-zero sets FAILED and does not stop the rest.
+  if home_component; then :; fi
+  if docker_component; then :; fi
+  if repos_component; then :; fi
+  if system_component; then :; fi
+
+  local component failed=0
+  if ! write_manifest; then
+    warn "could not write MANIFEST.txt"
+    failed=1
+  fi
+  if ! write_checksums; then
+    warn "could not write CHECKSUMS.sha256"
+    failed=1
+  fi
+
+  for component in home docker repos system; do
+    case "${STATUS[$component]:-unknown}" in
+      FAILED:*) failed=1 ;;
+    esac
+    say "  $component: ${STATUS[$component]:-unknown}"
+  done
+
+  # The completion marker is what the next run's docker_component trusts
+  # before hardlinking archives. Write it only after every component and the
+  # checksums succeeded, so an interrupted run can never be a source of
+  # truncated archives.
+  if (( failed == 0 )); then
+    if ! : >"$SNAP_DIR/.shippi-complete"; then
+      warn "could not write $SNAP_DIR/.shippi-complete"
+      failed=1
+    fi
+  fi
+
+  say "snapshot: $SNAP_DIR"
+
+  # latest must not point at a snapshot with a FAILED component: the restore
+  # runbook tells users never to restore from one, so a half-good snapshot must
+  # not become the default. Only a clean run repoints it. It is repointed
+  # before pruning so that pruning never removes the snapshot latest points at.
+  # A user-owned regular entry is preserved without failing the run; a real
+  # link failure means publication failed and the run must exit non-zero.
+  local published=0 latest_rc=0
+  if (( failed == 0 )); then
+    set_latest "$HOST_DIR" "$SNAP_NAME" || latest_rc=$?
+    case "$latest_rc" in
+      0)
+        say "latest:   $HOST_DIR/latest -> $SNAP_NAME"
+        published=1
+        ;;
+      2)
+        warn "$HOST_DIR/latest exists and is not a symlink; leaving the user-owned entry alone and not repointing latest"
+        ;;
+      *)
+        warn "could not update $HOST_DIR/latest"
+        failed=1
+        ;;
+    esac
+  fi
+
+  # Prune only after a clean run that published latest first. A partial
+  # snapshot may be the only complete copy of something on this drive, so
+  # deleting older snapshots next to a failure would turn one failed component
+  # into data loss; a clean run whose latest could not be repointed keeps its
+  # old snapshots too, because pruning could remove the snapshot latest still
+  # names.
+  if (( failed == 0 && published == 1 )); then
+    if ! prune_snapshots "$KEEP" "$HOST_DIR"; then
+      # Keep the newly published latest and completed snapshot intact so the
+      # next run can retry retention; the error still fails this run loudly.
+      warn "pruning did not complete; latest and this snapshot were kept"
+      failed=1
+    fi
+  elif (( failed == 0 && KEEP > 0 )); then
+    warn "not pruning old snapshots because latest was not published"
+  elif (( KEEP > 0 )); then
+    warn "not pruning old snapshots because this run had failures"
+  fi
+
+  if (( failed )); then
+    return 1
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+main() {
+  parse_args "$@"
+
+  case "$MODE" in
+    help)
+      usage
+      exit 0
+      ;;
+    list)
+      list_candidates
+      exit 0
+      ;;
+    verify)
+      if verify_snapshot "$VERIFY_DIR"; then
+        exit 0
+      else
+        exit 1
+      fi
+      ;;
+    backup)
+      ;;
+  esac
+
+  if [[ -z $DEST ]]; then
+    # --yes means "never prompt", so a missing destination is an error rather
+    # than a reason to open an interactive picker, even on a TTY.
+    if (( ASSUME_YES )); then
+      err "--dest is required with --yes"
+      {
+        printf '%s\n' "candidate drives:"
+        list_candidates
+      } >&2
+      exit 2
+    fi
+    if [[ ! -t 0 ]]; then
+      err "no destination given (use --dest or SHIPPI_BACKUP_DEST)"
+      {
+        printf '%s\n' "candidate drives:"
+        list_candidates
+      } >&2
+      exit 2
+    fi
+    if ! choose_destination; then
+      exit 2
+    fi
+  fi
+
+  if ! validate_destination "$DEST"; then
+    exit 2
+  fi
+  if ! check_source_space; then
+    exit 2
+  fi
+
+  if run_backup; then
+    exit 0
+  else
+    exit 1
+  fi
+}
+
+# Guarded so a test can source this file for its helpers without starting a
+# backup. Sibling bin/shippi-harden does the same.
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  main "$@"
+fi

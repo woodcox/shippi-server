@@ -36,11 +36,14 @@ iso2sd() {
   sudo eject "$drive"
 }
 
-# Format an entire drive for a single partition using exFAT
+# Format an entire drive for a single partition using exFAT.
+# Note: exFAT cannot store symlinks, so shippi-backup refuses it as a
+# destination; format a backup drive with mkfs.ext4 instead.
 format-drive() {
   if (( $# != 2 )); then
     echo "Usage: format-drive <device> <name>"
     echo "Example: format-drive /dev/sda 'My Stuff'"
+    echo "Not for shippi-backup drives: exFAT cannot store symlinks; use mkfs.ext4."
     echo -e "\nAvailable drives:"
     lsblk -d -o NAME -n | awk '{print "/dev/"$1}'
   else

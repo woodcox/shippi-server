@@ -69,6 +69,7 @@ page_commands() {
   cmd "shippi-setup"   "Set git name, email and GitHub CLI auth"
   cmd "shippi-ssh"     "Add SSH key for remote access"
   cmd "shippi-harden"  "Run the security hardening tool (asks for sudo; try --dry-run first)"
+  cmd "shippi-backup"  "Back up home, Docker images and git repos to a drive"
 
   section "AI Tools"
   cmd "oc"  "opencode"
@@ -260,7 +261,7 @@ page_functions() {
 
   section "Drives"
   cmd "iso2sd <iso> [device]"        "Write an ISO to an SD card / USB drive"
-  cmd "format-drive <device> <name>" "Wipe and format a whole drive as exFAT"
+  cmd "format-drive <device> <name>" "Wipe and format a whole drive as exFAT (not a shippi-backup target; use ext4)"
 
   section "Files"
   cmd "sff <destination>"            "Pick a file with fzf and scp it away"

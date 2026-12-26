@@ -856,8 +856,8 @@ _docker_available_platforms() {
 # A multi-platform image can lose a variant between the pre-save probe and
 # `docker save`; naming the archive from its own inventory keeps a later run
 # with the full platform set from reusing a partial archive. Returns non-zero
-# when the archive exposes no platform metadata so the caller falls back to the
-# pre-save probe.
+# when the archive exposes no platform metadata, so the caller names the archive
+# from a per-archive nonce instead of trusting the pre-save probe.
 _archive_available_platforms() {
   local archive="$1" index out
   command -v jq >/dev/null 2>&1 || return 1
@@ -999,18 +999,35 @@ docker_component() {
     reuse_allowed=1
     multi_platform=0
     platforms=""
-    desc="$(docker image inspect --format '{{json .Descriptor}}' "${tags[0]}" 2>/dev/null)" || desc=""
-    case "$desc" in
-      *'image.index'*|*'manifest.list'*)
-        # Multi-platform: the available platform set is only reachable through
-        # the API. If it cannot be read, disable reuse for this image rather
-        # than risk reusing an archive that omits a newly pulled variant.
-        multi_platform=1
-        if ! platforms="$(_docker_available_platforms "$id")"; then
+    # Reuse is only allowed when the image's descriptor was read and positively
+    # classified. A failed inspection, or a descriptor that is neither a known
+    # multi-platform index nor a clearly single-platform manifest, disables
+    # reuse: without a positive read we cannot be sure what a fresh save would
+    # write, so a hardlinked archive could omit a variant.
+    if desc="$(docker image inspect --format '{{json .Descriptor}}' "${tags[0]}" 2>/dev/null)"; then
+      case "$desc" in
+        *'image.index'*|*'manifest.list'*)
+          # Multi-platform: the available platform set is only reachable through
+          # the API. If it cannot be read, disable reuse for this image rather
+          # than risk reusing an archive that omits a newly pulled variant.
+          multi_platform=1
+          if ! platforms="$(_docker_available_platforms "$id")"; then
+            reuse_allowed=0
+          fi
+          ;;
+        *'image.manifest'*|*'distribution.manifest.v2'*)
+          # A positively identified single-platform manifest: reuse is keyed on
+          # the image ID and tag set alone, with no variant to add.
+          ;;
+        *)
+          # The descriptor was read but is not a recognisable multi-platform
+          # index or single-platform manifest.
           reuse_allowed=0
-        fi
-        ;;
-    esac
+          ;;
+      esac
+    else
+      reuse_allowed=0
+    fi
     taghash="$(printf '%s\n' "${tags[@]}" "$platforms" | LC_ALL=C sort | sha256sum | cut -c1-12)"
     out="$dir/images/${safe}-${short}-${taghash}.tar.gz"
 
@@ -1061,9 +1078,19 @@ docker_component() {
         # probe saw, naming it by the archive's inventory ensures a later run
         # with the full platform set will not reuse the partial archive.
         final_hash="$taghash"
-        if (( multi_platform )) &&
-          archive_platforms="$(_archive_available_platforms "$partial")"; then
-          final_hash="$(printf '%s\n' "${tags[@]}" "$archive_platforms" | LC_ALL=C sort | sha256sum | cut -c1-12)"
+        if (( multi_platform )); then
+          if archive_platforms="$(_archive_available_platforms "$partial")"; then
+            final_hash="$(printf '%s\n' "${tags[@]}" "$archive_platforms" | LC_ALL=C sort | sha256sum | cut -c1-12)"
+          else
+            # The archive's own platform inventory could not be read, so the
+            # pre-save probe is the only (untrusted) inventory. Naming the
+            # archive from it would be recomputed by a later run and reused even
+            # though the daemon may have saved fewer platforms than the probe
+            # saw. Name it from a per-archive nonce instead, so a later run can
+            # never reuse a mis-named archive; it is still a complete, restorable
+            # archive, just not a hardlink source.
+            final_hash="$(printf '%s\n' "${tags[@]}" "unverifiable-$$-$RANDOM" | LC_ALL=C sort | sha256sum | cut -c1-12)"
+          fi
         fi
         final_out="$dir/images/${safe}-${short}-${final_hash}.tar.gz"
         # A rename can still fail (read-only filesystem, full disk) after the
@@ -1359,13 +1386,19 @@ repos_component() {
     branch="$(git -C "$repo" rev-parse --abbrev-ref HEAD 2>/dev/null || printf '?')"
     head="$(git -C "$repo" log -1 --format='%H %s' 2>/dev/null || printf 'no commits')"
     dirty="$(git -C "$repo" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
-    {
+    # The inventory entry is part of the backup: an append that fails (full
+    # disk, read-only filesystem) must fail the component, not report a bundle
+    # as recorded when its metadata never reached repos.txt.
+    if ! {
       printf 'path: %s\n' "$rel"
       printf '  bundle: %s\n' "bundles/$rel.bundle"
       printf '  branch: %s\n' "$branch"
       printf '  head: %s\n' "$head"
       printf '  uncommitted: %s change(s) (uncommitted work is only in home/)\n\n' "$dirty"
-    } >>"$outdir/repos.txt"
+    } >>"$outdir/repos.txt"; then
+      failed=1
+      warn "could not record bundle metadata for $rel in repos.txt"
+    fi
   done
 
   if (( failed )); then
@@ -1579,7 +1612,7 @@ write_checksums() {
 prune_snapshots() {
   local keep="$1" hostdir="$2"
   local -a snaps=()
-  local snap completed=0 rc=0 d retire base retiring="$hostdir/.shippi-retiring"
+  local snap completed=0 rc=0 d retire base marker retiring="$hostdir/.shippi-retiring"
   local nullglob_was_set=0 dotglob_was_set=0
 
   (( keep == 0 )) && return 0
@@ -1626,16 +1659,28 @@ prune_snapshots() {
             continue
             ;;
         esac
-        # Only snapshots are ours to delete. An unmarked entry is user data
-        # that happens to sit inside the retirement directory, so preserve it
-        # without treating the skip as an error.
-        if [[ ! -f "$d/.shippi-snapshot" || -L "$d/.shippi-snapshot" ]]; then
+        # Ownership evidence lives in a sibling marker *outside* the payload: a
+        # partial `rm -rf` can delete the in-payload `.shippi-snapshot` marker
+        # first and strand the rest as unowned, which this sweep would then skip
+        # forever. The sibling marker is only removed after the entry's deletion
+        # succeeds, so an interrupted delete is still recognised as ours on the
+        # next retry. The legacy in-payload marker still identifies retirements
+        # made before this fix.
+        marker="$retiring/.owned.${d##*/}"
+        if [[ ! -f $marker && ( ! -f "$d/.shippi-snapshot" || -L "$d/.shippi-snapshot" ) ]]; then
           warn "skipping unmarked entry in retirement directory: $d"
           continue
         fi
+        # Make the tool-owned tree writable and traversable before removing it,
+        # so directories copied in with restrictive source permissions can still
+        # be deleted. Directories only: files may be hardlinked to retained
+        # snapshots, and chmod on them would change the retained copy too.
+        find "$d" -type d -exec chmod u+rwx {} + 2>/dev/null || true
         if ! rm -rf -- "$d"; then
           warn "could not remove retired snapshot $d"
           rc=1
+        else
+          rm -f -- "$marker"
         fi
       done
     fi
@@ -1679,6 +1724,7 @@ prune_snapshots() {
             continue
           fi
           retire="$retiring/$base-$$-$RANDOM"
+          marker="$retiring/.owned.${retire##*/}"
           # Take the victim out of the eligible snapshot namespace before
           # removing any payload. If recursive deletion is interrupted, the
           # damaged directory is ignored as a snapshot (not counted toward
@@ -1688,9 +1734,27 @@ prune_snapshots() {
             rc=1
             continue
           fi
+          # Record ownership in a marker that lives outside the payload, so a
+          # partially-completed delete below cannot erase the evidence that this
+          # entry is ours to remove. It is removed only after the recursive
+          # deletion succeeds. If it cannot be written, leave the entry intact
+          # (its in-payload `.shippi-snapshot` is still a fallback signal) for
+          # the next run rather than risk stranding an unmarked half-delete.
+          if ! : >"$marker"; then
+            warn "could not write ownership marker for $retire"
+            rc=1
+            continue
+          fi
+          # Make the tree writable and traversable before deleting it, so
+          # directories copied in with restrictive source permissions can be
+          # removed. Directories only: files may be hardlinked to retained
+          # snapshots.
+          find "$retire" -type d -exec chmod u+rwx {} + 2>/dev/null || true
           if ! rm -rf -- "$retire"; then
             warn "could not remove retired snapshot $retire"
             rc=1
+          else
+            rm -f -- "$marker"
           fi
         fi
         ;;

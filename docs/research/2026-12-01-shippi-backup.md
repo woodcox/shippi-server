@@ -127,6 +127,14 @@ One bad image does not lose the home snapshot.
   `volumes.json`, and a volume replaced during export is rejected. A volume
   export failure is a warning in `MANIFEST.txt`, not a failed run, because the
   rest of the backup is still useful without it.
+
+  `--with-volumes` reads the live volume directory without quiescing the
+  application or taking a storage snapshot, so a service that updates several
+  related files while the export runs (a database, a mail store, anything with
+  multi-file state) can produce a readable but inconsistent recovery point. For
+  such services the capture has a precondition: stop or quiesce the app first,
+  or take an app-consistent export (for example `pg_dump` or `mysqldump`) and
+  back that file up under `$HOME` instead of relying on the raw volume.
 - **Secrets in `$HOME` are copied in the clear.** SSH keys, tokens in
   dotfiles, `.env` files, browser profiles and anything else under `$HOME` are
   in `home/` exactly as they are on the box. There is no encryption, no
@@ -339,11 +347,17 @@ bare repository. Everything below also works directly with `rsync`, `gzip`,
    system and mount the old disk). From a shell that is not using the home
    directory you are about to overwrite:
 
-   First make sure the snapshot copy is **not inside the `$HOME` you are about
-   to overwrite**. `--dest "$HOME/backups"` is allowed, and in that case
-   `--delete` sees the snapshot as an extra receiver directory and removes it
-   along with the other backups while the copy runs. Move or copy the snapshot
-   to another filesystem first; the drive it came from is the simplest place.
+   First make sure the backup destination is **not inside the `$HOME` you are
+   about to overwrite**. A destination under `$HOME` (for example
+   `--dest "$HOME/backups"`) is allowed but is excluded from the home mirror,
+   so `--delete` sees the whole destination as an extra receiver directory and
+   removes it while the copy runs. Staging one snapshot in step 2 protects only
+   that one copy: every *other* snapshot in that history, and the `latest`
+   pointer, still lives under `$HOME` and is deleted by the `--delete` form
+   below. Before any `--delete` restore, move or copy the **entire** backup
+   destination — the complete history, not just the snapshot you are restoring —
+   to another filesystem, or use the non-deleting restore; the drive the
+   snapshots came from is the simplest place to move them to.
 
    ```bash
    rsync -aHAX --numeric-ids --checksum --delete "$snap/home/" "$HOME/"

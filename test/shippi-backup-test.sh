@@ -1217,7 +1217,7 @@ SHIM
   chmod +x "$curlbin/curl"
 
   run_platform_backup() {
-    env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP \
+    env -u SHIPPI_BACKUP_DEST -u SHIPPI_BACKUP_KEEP -u DOCKER_HOST \
       HOME="$TEST_HOME" PATH="$curlbin:$FAKE_BIN:$PATH" TMPDIR="$ROOT/tmp" \
       bash "$SCRIPT" --dest "$d" --allow-unmounted --yes </dev/null
   }
